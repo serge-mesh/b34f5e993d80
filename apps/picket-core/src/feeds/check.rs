@@ -1083,6 +1083,12 @@ async fn finish_feeds(
         return Ok(());
     };
     state.alerts.announce(ch);
+    #[cfg(feature = "testkit")]
+    state
+        .feeds
+        .sqs
+        .checkpoint(super::sqs::PausePoint::AfterProviderCommit)
+        .await;
     if let Some(applied) = applied.filter(|a| !a.created.is_empty()) {
         tracing::info!(provider = %provider, feeds = ?applied.created, bundled = ?applied.bundled, "the provider's listing added feeds");
         // Queue the first download while this check owns the provider, before any per-file write can fail.
@@ -1166,7 +1172,9 @@ async fn finish_feeds(
         trigger_edited,
         schedule_gen: expected_gen,
         trigger_commit_gen: expected_trigger_gen,
-    } = state.feeds.provider_checked(&provider, now_done, &pdef.trigger);
+    } = state
+        .feeds
+        .provider_checked(&provider, now_done, &pdef.trigger, provider_gen);
     if nudged_during {
         // A nudge during the check: due again when it ends (feed-scheduling.md §7).
         state.feeds.want_now(&provider, Cause::Sqs);

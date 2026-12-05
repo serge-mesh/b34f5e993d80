@@ -100,6 +100,9 @@ pub enum PausePoint {
     TaskExited,
     BeforeDelete,
     BeforeCheckRoute,
+    /// A provider check has committed its provider-level result and not yet its feeds' or its
+    /// schedule's.
+    AfterProviderCommit,
     BeforeGithubDiscoveryRoute,
     DeleteComplete,
     PollDecision,

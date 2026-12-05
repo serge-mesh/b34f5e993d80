@@ -906,14 +906,28 @@ impl Feeds {
     /// its feeds' asks. Returns the trigger's next time, and whether the trigger is no longer
     /// `used` (the feeds' asks the check stored are then the old trigger's:
     /// [`Feeds::trigger_edited`] derives them again).
-    pub(crate) fn provider_checked(&self, provider: &str, at: Timestamp, used: &Trigger) -> ProviderChecked {
+    ///
+    /// `source_gen` is the provider source generation the check ran under. An edit of the source
+    /// while it ran (a newer generation: a source, module, config or proxy change) reset the
+    /// provider's last check, so the edited source's own check isn't held back by `min_interval`
+    /// (`config::store::invalidate_provider_source`); this check, of the old source, leaves that
+    /// reset in place rather than record its time over it.
+    pub(crate) fn provider_checked(
+        &self,
+        provider: &str,
+        at: Timestamp,
+        used: &Trigger,
+        source_gen: Option<i64>,
+    ) -> ProviderChecked {
         let r = self
             .with(|i| {
                 let p = i.providers.entry(provider.to_string()).or_default();
                 let trigger = p.def.as_ref().map_or(used, |d| &d.trigger);
                 let changed = trigger != used;
                 p.trigger_next = schedule::trigger_next(trigger, at, Some(at));
-                p.last_check = Some(at);
+                if p.generations.source == source_gen {
+                    p.last_check = Some(at);
+                }
                 p.cause = None;
                 p.force = false;
                 ProviderChecked {
@@ -3568,7 +3582,8 @@ mod lifecycle_tests {
             p.queued = Some(Cause::merge(p.queued, Cause::First));
         });
         let used = rt(&f, |p| p.def.as_ref().unwrap().trigger.clone());
-        f.provider_checked(P, now, &used);
+        let source = rt(&f, |p| p.generations.source);
+        f.provider_checked(P, now, &used, source);
         let _ = f.complete(P, now);
         assert_eq!(
             tick(&f, now + secs(1)),
