@@ -1072,7 +1072,7 @@ impl Bypass {
             for (keys, _) in &mut granted {
                 let (kept, moved): (Vec<FwKey>, Vec<FwKey>) =
                     keys.drain(..).partition(|k| listed.contains(k));
-                edge.fw.set_allow(&moved, None);
+                edge.fw.revoke_allow(&text, &moved);
                 *keys = kept;
             }
         }
@@ -1113,7 +1113,7 @@ impl Bypass {
         drop_moved_after_write(edge, shortened.iter_mut());
         for a in &ends {
             if a.kind == AllowKind::Ip {
-                edge.fw.set_allow(&allow_keys(a), None);
+                edge.fw.revoke_allow(&a.device, &allow_keys(a));
             }
         }
         // A shortened allow lowers its entries' expiry (edge-firewall.md §3).
@@ -1144,7 +1144,7 @@ impl Bypass {
             tokio::task::spawn_blocking(move || allows.end(&ids, AllowAction::Revoked, &via)).await??;
         for a in &ended {
             if a.kind == AllowKind::Ip {
-                edge.fw.set_allow(&allow_keys(a), None);
+                edge.fw.revoke_allow(&a.device, &allow_keys(a));
             }
         }
         Ok(ended)
@@ -1294,8 +1294,9 @@ impl Bypass {
         // Changed allows: shortened (logged `changed`, `via: config`) or expanded to the
         // device's new addresses (no record: `allow` records carry no addresses), or both.
         let mut changes: Vec<(StoredAllow, Option<AllowAction>)> = Vec::new();
-        // Keys this re-check granted to new addresses (put back if nothing records them).
-        let mut granted: Vec<FwKey> = Vec::new();
+        // Keys this re-check granted to new addresses, with the device each was granted to (put
+        // back if nothing records them). A catch-up re-checks every device's allows.
+        let mut granted: DeviceKeys = Vec::new();
         for a in edge.allows.list() {
             if only.is_some_and(|d| d != a.device) || a.expires_at <= now {
                 continue;
@@ -1362,24 +1363,30 @@ impl Bypass {
                     {
                         n.addresses.retain(|x| owned_by_or_unknown(edge, x, &m));
                         if let Ok(ip) = n.target.parse::<IpAddr>().map(|i| i.to_canonical()) {
-                            let added: Vec<IpAddr> = current
-                                .iter()
+                            // The device's addresses as the table holds them now, not as
+                            // `current` read them above: an address that moved since would come
+                            // back in with the others.
+                            let added: Vec<IpAddr> = edge
+                                .neighbours
+                                .addresses_of(&m)
+                                .into_iter()
                                 .filter(|x| {
                                     x.is_ipv4() == ip.is_ipv4() && !n.addresses.contains(&x.to_string())
                                 })
-                                .copied()
                                 .collect();
                             let secs = secs_until(n.expires_at, now);
-                            if !added.is_empty() {
-                                match edge.fw.grant_allow(&n.device, &added, ip, secs).await {
+                            // One grant per address: an address that changes owner before its
+                            // grant is refused alone, and the device's other new addresses are
+                            // still covered (a grant is all or nothing).
+                            for x in added {
+                                match edge.fw.grant_allow(&n.device, &[x], ip, secs).await {
                                     Ok(keys) => {
-                                        granted.extend(keys);
-                                        n.addresses.extend(added.iter().map(|x| x.to_string()));
+                                        granted.extend(keys.into_iter().map(|k| (n.device.clone(), k)));
+                                        n.addresses.push(x.to_string());
                                     }
-                                    Err(e) => tracing::debug!(
-                                        "allow {}: not expanded to {added:?}: {e}",
-                                        n.allow_id
-                                    ),
+                                    Err(e) => {
+                                        tracing::debug!("allow {}: not expanded to {x}: {e}", n.allow_id)
+                                    }
                                 }
                             }
                         }
@@ -1408,9 +1415,9 @@ impl Bypass {
         }
         let listed: std::collections::HashSet<FwKey> =
             changes.iter().flat_map(|(n, _)| allow_keys(n)).collect();
-        let (granted, moved): (Vec<FwKey>, Vec<FwKey>) =
-            granted.into_iter().partition(|k| listed.contains(k));
-        edge.fw.set_allow(&moved, None);
+        let (granted, moved): (DeviceKeys, DeviceKeys) =
+            granted.into_iter().partition(|(_, k)| listed.contains(k));
+        revoke_each(edge, &moved);
         // Every change takes effect whether or not allows.json takes it, address expansions
         // included (their kernel entries exist already): the memory stays authoritative, so a
         // later revocation removes every address it lists, and the write is retried until it
@@ -1434,13 +1441,13 @@ impl Bypass {
         if let Some(e) = failed {
             tracing::warn!("re-checking temporary allows: {e}");
             // Nothing recorded: the new addresses' entries go again.
-            edge.fw.set_allow(&granted, None);
+            revoke_each(edge, &granted);
             return;
         }
         drop_moved_after_write(edge, changes.iter_mut().map(|(a, _)| a));
         for a in &revoke {
             if a.kind == AllowKind::Ip {
-                edge.fw.set_allow(&allow_keys(a), None);
+                edge.fw.revoke_allow(&a.device, &allow_keys(a));
             }
         }
         for (a, action) in &changes {
@@ -1495,13 +1502,24 @@ impl Bypass {
     }
 }
 
-/// Whether the address `x` (text) belongs to the device `m` in the neighbour table, or to no
-/// device there (aged out): an IP allow keeps listing it. One another device holds is that
-/// device's (edge-firewall.md §1).
+/// Keys, each with the device (its allow's `device`) it was granted to.
+type DeviceKeys = Vec<(String, FwKey)>;
+
+/// Ends the IP allow on each key for the device it was granted to.
+fn revoke_each(edge: &Edge, keys: &[(String, FwKey)]) {
+    for (device, k) in keys {
+        edge.fw.revoke_allow(device, std::slice::from_ref(k));
+    }
+}
+
+/// Whether the address `x` (text) belongs to the device `m`, or to no device known: an IP allow
+/// keeps listing it (an address that aged out of the neighbour table with no move seen stays
+/// listed). One another device holds, in the table or as the owner the firewall last saw for it
+/// once it aged out, is that device's (edge-firewall.md §1).
 fn owned_by_or_unknown(edge: &Edge, x: &str, m: &crate::neighbours::Mac) -> bool {
     x.parse::<IpAddr>()
         .ok()
-        .and_then(|ip| edge.neighbours.mac_of(&ip))
+        .and_then(|ip| edge.fw.owner_mac(&ip, true))
         .is_none_or(|o| o == *m)
 }
 
@@ -1533,7 +1551,7 @@ fn drop_moved_after_write<'a>(edge: &Edge, allows: impl IntoIterator<Item = &'a 
             addresses: moved,
             ..a.clone()
         };
-        edge.fw.set_allow(&allow_keys(&gone), None);
+        edge.fw.revoke_allow(&a.device, &allow_keys(&gone));
         a.addresses = kept;
     }
 }
@@ -1548,19 +1566,19 @@ fn undo_grants(edge: &Edge, device: &str, granted: &[(Vec<FwKey>, Option<StoredA
     let still_held = |k: &FwKey| {
         mac.is_none_or(|m| {
             k.src
-                .is_none_or(|ip| edge.neighbours.mac_of(&ip).is_none_or(|o| o == m))
+                .is_none_or(|ip| edge.fw.owner_mac(&ip, true).is_none_or(|o| o == m))
         })
     };
     for (keys, prev) in granted {
         match prev {
-            None => edge.fw.set_allow(keys, None),
+            None => edge.fw.revoke_allow(device, keys),
             Some(old) => {
                 let had = allow_keys(old);
                 let (kept, added): (Vec<FwKey>, Vec<FwKey>) =
                     keys.iter().partition(|k| had.contains(k) && still_held(k));
                 edge.fw
                     .retime_allow(device, &kept, secs_until(old.expires_at, now));
-                edge.fw.set_allow(&added, None);
+                edge.fw.revoke_allow(device, &added);
             }
         }
     }
