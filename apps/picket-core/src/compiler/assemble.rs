@@ -738,7 +738,10 @@ async fn plan_parts(state: &SharedState, ctx: &mut Ctx) -> Result<()> {
             .read(move |c| Ok::<_, anyhow::Error>(store::shard_rows(c, &b)?))
             .await?
     };
-    let now = jiff::Timestamp::now();
+    // A base's age is counted on the build's own clock, the one that stamped its `created_at`
+    // (a pinned build time in tests, the time of the build otherwise): measured against another
+    // clock, every base of a build stamped with a fixed time turns old on a calendar date.
+    let now = crate::util::parse_ts(&ctx.now).unwrap_or_else(jiff::Timestamp::now);
     let old_cutoff = crate::util::ts(&(now - jiff::SignedDuration::from_hours(24 * (MAX_BASE_AGE_DAYS))));
     for part in [Part::Hot, Part::Cold] {
         // A fresh build plans from the previous head's directory and counter too (#153 step 0):
