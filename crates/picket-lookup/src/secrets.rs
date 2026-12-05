@@ -196,16 +196,26 @@ struct Remembered {
 }
 
 impl Remembered {
-    /// Adds `used` to the pairs (bounded: the oldest go first).
+    /// Adds `used` to the pairs, as the newest: a pair already held moves to the newest end, so
+    /// the bound drops the pairs resolved longest ago, not a value just resolved again.
     fn add(&mut self, used: &[(String, String)]) {
-        let fresh: Vec<&(String, String)> = used
-            .iter()
-            .filter(|u| !u.1.is_empty() && !self.pairs.contains(u))
-            .collect();
-        if fresh.is_empty() {
+        let mut added = false;
+        for u in used.iter().filter(|u| !u.1.is_empty()) {
+            match self.pairs.iter().position(|p| p == u) {
+                Some(i) => {
+                    let p = self.pairs.remove(i);
+                    self.pairs.push(p);
+                }
+                None => {
+                    self.pairs.push(u.clone());
+                    added = true;
+                }
+            }
+        }
+        // Moved pairs leave the redactor's values as they were.
+        if !added {
             return;
         }
-        self.pairs.extend(fresh.into_iter().cloned());
         let over = self.pairs.len().saturating_sub(MAX_REMEMBERED);
         self.pairs.drain(..over);
         self.redactor = Arc::new(Redactor::new(self.pairs.clone()));
@@ -406,8 +416,11 @@ impl Redactor {
                 continue;
             }
             let reference = format!("{SECRET_PREFIX}{name}}}");
-            let whole_token = value.len() < MIN_SUBSTRING_SECRET;
             for text in encodings(&value) {
+                // A form shorter than the value (URL path serialisation drops dot segments:
+                // "12345678/../a" becomes "a") is as short as any short value, and matched
+                // within words it would replace every occurrence of a common string.
+                let whole_token = value.len() < MIN_SUBSTRING_SECRET || text.len() < MIN_SUBSTRING_SECRET;
                 if !needles.iter().any(|n| n.text == text) {
                     needles.push(Needle {
                         text,
@@ -489,6 +502,37 @@ mod tests {
             pairs[20].1,
             "the redactor follows the eviction"
         );
+    }
+
+    /// The bound drops the pairs resolved longest ago: a pair resolved again moves to the
+    /// newest end, so it outlives pairs resolved once before it.
+    #[test]
+    fn a_value_resolved_again_is_kept_over_older_ones() {
+        let pair = |i: usize| (format!("n{i}"), format!("recency-test-value-n{i:04}"));
+        let mut r = Remembered::default();
+        r.add(&[pair(0), pair(1)]);
+        r.add(&[pair(0)]);
+        assert_eq!(r.pairs, [pair(1), pair(0)], "the reused pair is the newest");
+        r.add(&(2..=MAX_REMEMBERED).map(pair).collect::<Vec<_>>());
+        assert_eq!(r.pairs.len(), MAX_REMEMBERED);
+        assert!(
+            !r.pairs.contains(&pair(1)),
+            "the pair resolved once is dropped first"
+        );
+        assert_eq!(
+            r.redactor.redact(&pair(0).1),
+            "${secret:n0}",
+            "the reused value is still masked"
+        );
+    }
+
+    /// A value of eight bytes or more whose URL path form is shorter (dot segments dropped) is
+    /// redacted only where that short form stands as a whole token, not within every word.
+    #[test]
+    fn a_value_whose_url_form_is_short_spares_other_words() {
+        let red = redactor("12345678/../a");
+        assert_eq!(red.redact("data"), "data");
+        assert_eq!(red.redact("x 12345678/../a y"), "x ${secret:k} y");
     }
 
     /// Resolved values reach the process-wide record (and [`redact_resolved`]); placeholders (the
