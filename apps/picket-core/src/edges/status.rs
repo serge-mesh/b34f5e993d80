@@ -577,6 +577,9 @@ pub async fn on_hello(
             }
             let tx = c.transaction()?;
             if !key_holds(&tx, &edge_id, &fp)? {
+                // The key changed, or the edge went, after the registry last refreshed: the hello
+                // registered on the stale registry and took a token it isn't entitled to.
+                hub.refund_hello(&edge_id);
                 return Ok(None);
             }
             let mut fx = Effects::default();

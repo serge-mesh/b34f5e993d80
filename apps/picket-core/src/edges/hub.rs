@@ -440,6 +440,19 @@ impl Hub {
         ok
     }
 
+    /// Gives back the token [`Hub::admit_hello`] took for a hello whose key, checked against the
+    /// database, turned out not to be the edge's: the registry hadn't caught up with a key change
+    /// or a deletion when the hello registered. A replaced key's hellos never spend the edge's
+    /// share (README §2, Bounded), and in that window they would, enough of them to refuse the
+    /// edge's new key.
+    pub fn refund_hello(&self, edge: &str) {
+        if let Ok(mut m) = self.hellos.lock()
+            && let Some((_, tokens)) = m.get_mut(edge)
+        {
+            *tokens = (*tokens + 1.0).min(HELLO_BURST);
+        }
+    }
+
     /// Hellos refused for their edge's rate since start.
     pub fn hellos_refused(&self) -> u64 {
         self.hellos_refused.load(Ordering::Relaxed)
@@ -672,6 +685,26 @@ mod tests {
             "deleted"
         );
         assert!(hub.register("e1", "SHA256:new", addr(), "b2").is_ok());
+    }
+
+    #[test]
+    fn a_hello_from_a_key_the_registry_still_held_gives_its_token_back() {
+        // #102: on a registry that hadn't caught up with a key change, the old key's hellos
+        // register and take tokens; the database then refuses them (`status::on_hello`), and the
+        // refund leaves the edge's share whole for its new key.
+        let hub = Hub::new();
+        hub.refresh_registry(&edges(&[("e1", "SHA256:old")])).unwrap();
+        for _ in 0..HELLO_BURST as usize {
+            assert!(hub.register("e1", "SHA256:old", addr(), "b1").is_ok());
+            hub.refund_hello("e1");
+        }
+        hub.refresh_registry(&edges(&[("e1", "SHA256:new")])).unwrap();
+        assert!(hub.register("e1", "SHA256:new", addr(), "b2").is_ok());
+        // A refund never raises the share past its burst.
+        hub.refund_hello("e1");
+        hub.refund_hello("e1");
+        let admitted = (0..50).filter(|_| hub.admit_hello("e1")).count();
+        assert_eq!(admitted, HELLO_BURST as usize);
     }
 
     #[test]
