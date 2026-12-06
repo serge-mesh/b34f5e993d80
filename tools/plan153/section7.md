@@ -15,13 +15,13 @@ median [min–max] over the repeats stated; counts are as the run wrote them.
 | 2. Writes and compaction | how much more exact overlays compact; front-coded against legacy writes | **Whole-base replacement by default and retiring overlays: rejected** on writes. Physical writes, journal included, and fixed partitions: open. |
 | 5. Rich-rule cost | binary pays past ~5% of activation CPU or 2× charged RAM | **RAM past 2× on every modifier-heavy fixture**, and, by estimate, CPU past 5% for lists with PSL entities: #67. The no-entity CPU shares are inflated by their test's small denominator. |
 | 6. Overrides, batches, revert | sizes, batches, peaks, revert time | **Sizes recorded.** Batch counts and per-batch peaks come from padded configs, and the revert from a warm store: real configs and a cold store are open. |
-| 7. `status.activations` | the counts §9 item 3 reads | **The counters that fired work**; several never fired. Which taints to narrow needs real deployments. |
-| 1. The update window | RSS, CPU, DNS p99 against `d309166`; does `BATCH_RESERVE` cover RSS | **Not settled.** No baseline ran, and the window p99 of an update isn't comparable with its control's. `BATCH_RESERVE`: #88. |
+| 7. `status.activations` | the counts §9 item 3 reads | **The counters that fired work**; several never fired. Which taints to narrow would need deployed edges, and Picket won't have any: closed. |
+| 1. The update window | RSS, CPU, DNS p99 against `d309166`; does `BATCH_RESERVE` cover RSS | **Accepted on absolute cost** (no uncontended machine is available): 44–69 ms of CPU for a delta and 149 ms for a base replacement, under 2 MiB of RSS, no query lost or wrong. The comparison with `d309166` is closed unmeasured. `BATCH_RESERVE`: #88. |
 | 3. ARM cold probe CPU | cold-probe CPU on a UniFi-class gateway | **Settled on the supported Cortex-A73 gateway.** Front coding adds about 5 µs of CPU per end-to-end cold hit. |
 
-#29 stays open for item 1, item 2's physical writes and fixed partitions, item 6 on real
-configs, and item 7 from deployed edges; "What would settle the rest", at the end, lists the method
-each needs. Decision record 0190 records the settled outcomes.
+#29 stays open for item 2's physical writes and fixed partitions, item 6 on real configs and a
+cold store, and item 7's scripted boot. "What would settle the rest", at the end, lists the
+method each needs. Decision record 0190 records the settled outcomes.
 
 ## The runs
 
@@ -358,13 +358,10 @@ needs an allow change beside it.)
 
 For #29, the measurements the method above couldn't make:
 
-- **Item 1 against a baseline, on a quiet machine.** On an uncontended machine, as #29 asks, run
-  `d309166` on its own format with the same pinned feeds. (An A/B of the delta codec on this build
-  would answer only the codec's share, not exact overlays', front-coded pages' or the layer's.)
-  Give update and control the same fixed window with a
-  thousand samples or more, so p99 means the same thing on both. Take CPU from thread or process
-  CPU clocks rather than ticks, give the base replacement a control with its own companions, and
-  ask names from a bounded, pre-warmed pool so the cache doesn't grow RSS under the measurement.
+- **Item 1 is closed.** No uncontended machine is available, so it was decided on the figures
+  above, as upper bounds: the absolute costs are small against the budget and the update rate,
+  and a regression against `d309166` of a size these runners can't resolve wouldn't change any
+  decision.
 - **`BATCH_RESERVE` (#88).** Read the edge's peak from a cgroup v2 `memory.peak`, each case in a
   process of its own and with and without query load, and set it against the joining-step reserve
   the planner actually applies. (`heap_verify` ran its six cases in one process, so allocator
@@ -378,8 +375,8 @@ For #29, the measurements the method above couldn't make:
   the same activation unchanged on the same build, the segment's drop outside the timer.
 - **The revert from a cold store**, and batch counts and per-batch peaks on unpadded configs at 64,
   128 and 384 MiB.
-- **Item 7 from deployed edges**, once there are some, and a scripted boot that fires the counters
-  that never did (an `answer_rule` taint needs an allow change beside it).
+- **Item 7: a scripted boot that fires the counters that never did** (an `answer_rule` taint needs
+  an allow change beside it). Counts from deployed edges are closed: Picket won't have any.
 
 **Harness defects to fix before the next campaign.** The gateway run above fixes the hosted cold probe's
 tick clock and residency checks. The remaining findings from the hosted campaign follow.
