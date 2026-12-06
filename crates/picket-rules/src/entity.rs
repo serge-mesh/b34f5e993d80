@@ -22,7 +22,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 
 use crate::modifiers::NameSemantics;
-use crate::psl::{PublicSuffixList, SuffixRule};
+use crate::psl::{PublicSuffixList, PublicSuffixTrie, SuffixRule};
 
 /// True when the entity `prefix` (`tracker` for `tracker.*`, normalised) covers the name, by
 /// urlfilter's `matchWildcard` (see the module docs). `labels` are the wire labels (most specific
@@ -34,58 +34,116 @@ pub fn entity_covers(
     sem: NameSemantics,
     list: &PublicSuffixList,
 ) -> bool {
+    entity_covers_trie(prefix, labels, text, sem, list.trie())
+}
+
+/// Zero-allocation [`entity_covers`] directly against a lookup-only [`PublicSuffixTrie`].
+pub fn entity_covers_trie(
+    prefix: &str,
+    labels: &[&[u8]],
+    text: &str,
+    sem: NameSemantics,
+    trie: &PublicSuffixTrie,
+) -> bool {
     let ordinary = labels.iter().all(|l| picket_api::names::is_ordinary_label(l));
     if sem == NameSemantics::Text || ordinary {
-        return covers_text(prefix, text, list);
+        return covers_text(prefix, text, trie);
     }
-    covers_labels(prefix, labels, list)
+    covers_labels(prefix, labels, trie)
 }
 
 /// urlfilter `matchWildcard(domain, prefix + ".*")` on the text form.
-fn covers_text(prefix: &str, text: &str, list: &PublicSuffixList) -> bool {
-    let w = format!("{prefix}.");
-    if !(text.starts_with(&w) || text.contains(&format!(".{w}"))) {
+fn covers_text(prefix: &str, text: &str, trie: &PublicSuffixTrie) -> bool {
+    let has_prefix_dot = text
+        .strip_prefix(prefix)
+        .is_some_and(|rest| rest.starts_with('.'))
+        || {
+            let mut hay = text;
+            let mut found = false;
+            while let Some(dot) = hay.find('.') {
+                let after_dot = hay.get(dot.saturating_add(1)..).unwrap_or("");
+                if after_dot
+                    .strip_prefix(prefix)
+                    .is_some_and(|rest| rest.starts_with('.'))
+                {
+                    found = true;
+                    break;
+                }
+                hay = after_dot;
+            }
+            found
+        };
+    if !has_prefix_dot {
         return false;
     }
-    let (ps, icann) = list.public_suffix(text);
-    icann && !ps.is_empty() && text.ends_with(&format!("{w}{ps}"))
+    let (ps, icann) = trie.public_suffix(text);
+    icann
+        && !ps.is_empty()
+        && text
+            .strip_suffix(ps)
+            .and_then(|r| r.strip_suffix('.'))
+            .is_some_and(|r| r.ends_with(prefix))
 }
 
-/// Whole labels: the name ends with the entity's labels followed by its ICANN public suffix
-/// (computed on the labels; a label holding a `.` byte is never a suffix label).
-fn covers_labels(prefix: &str, labels: &[&[u8]], list: &PublicSuffixList) -> bool {
-    // The public suffix of the trailing labels that hold no `.` byte (the wire's boundaries).
+/// Whole labels (zero heap allocations): the name ends with the entity's labels followed by its
+/// ICANN public suffix (computed on the trailing labels that hold no `.` byte).
+fn covers_labels(prefix: &str, labels: &[&[u8]], trie: &PublicSuffixTrie) -> bool {
     let tail_start = labels
         .iter()
         .rposition(|l| l.contains(&b'.'))
         .map_or(0, |j| j.saturating_add(1));
-    let tail: Vec<String> = labels
-        .get(tail_start..)
-        .unwrap_or(&[])
-        .iter()
-        .map(|l| String::from_utf8_lossy(&l.to_ascii_lowercase()).into_owned())
-        .collect();
+    let tail = labels.get(tail_start..).unwrap_or(&[]);
     if tail.is_empty() {
         return false;
     }
-    let dotted = tail.join(".");
-    let (ps, icann) = list.public_suffix(&dotted);
-    if !icann || ps.is_empty() {
+    let (ps_labels, icann) = trie.public_suffix_labels(tail);
+    if !icann || ps_labels == 0 {
         return false;
     }
-    let ps_labels = ps.split('.').count();
-    let p: Vec<&str> = prefix.split('.').collect();
-    let need = ps_labels.saturating_add(p.len());
+    let p_len = prefix.split('.').count();
+    let need = ps_labels.saturating_add(p_len);
     if labels.len() < need || tail.len() < ps_labels {
         return false;
     }
     let start = labels.len().saturating_sub(need);
     labels
-        .get(start..start.saturating_add(p.len()))
+        .get(start..start.saturating_add(p_len))
         .unwrap_or(&[])
         .iter()
-        .zip(&p)
+        .zip(prefix.split('.'))
         .all(|(l, q)| l.eq_ignore_ascii_case(q.as_bytes()))
+}
+
+#[derive(Clone, Debug)]
+enum EntityList {
+    /// Full serializable public suffix list (core compilation and `EntityTable`).
+    Full(Arc<PublicSuffixList>),
+    /// Compact lookup-only trie (materialised from an edge `RichSegment` without a table).
+    Lookup(Arc<PublicSuffixTrie>),
+}
+
+impl EntityList {
+    fn trie(&self) -> &PublicSuffixTrie {
+        match self {
+            EntityList::Full(l) => l.trie(),
+            EntityList::Lookup(t) => t,
+        }
+    }
+
+    fn ptr_eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (EntityList::Full(a), EntityList::Full(b)) => Arc::ptr_eq(a, b),
+            (EntityList::Lookup(a), EntityList::Lookup(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        }
+    }
+
+    fn memory_usage(&self) -> usize {
+        match self {
+            EntityList::Full(l) => list_memory_usage(l),
+            EntityList::Lookup(t) => trie_memory_usage(t),
+        }
+    }
 }
 
 /// An entity expanded for the edge: the part of the public suffix list that decides it, as a
@@ -100,14 +158,20 @@ fn covers_labels(prefix: &str, labels: &[&[u8]], list: &PublicSuffixList) -> boo
 pub struct EntityExpansion {
     /// The entity's prefix (`tracker` for `tracker.*`).
     pub prefix: String,
-    /// The suffix rules that decide it (see the module docs), in list order, ready to look up;
-    /// `None` until expanded or linked.
-    list: Option<Arc<PublicSuffixList>>,
+    /// The suffix lookup structure (full list or lookup-only trie); `None` until expanded/linked.
+    list: Option<EntityList>,
 }
 
 impl PartialEq for EntityExpansion {
     fn eq(&self, other: &Self) -> bool {
-        self.prefix == other.prefix && self.rules() == other.rules()
+        if self.prefix != other.prefix {
+            return false;
+        }
+        match (&self.list, &other.list) {
+            (None, None) => true,
+            (Some(a), Some(b)) => a.ptr_eq(b) || a.trie().trie_eq(b.trie()),
+            _ => false,
+        }
     }
 }
 
@@ -116,7 +180,13 @@ impl Eq for EntityExpansion {}
 impl std::hash::Hash for EntityExpansion {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
         self.prefix.hash(state);
-        self.rules().hash(state);
+        match &self.list {
+            Some(l) => {
+                true.hash(state);
+                l.trie().trie_digest().hash(state);
+            }
+            None => false.hash(state),
+        }
     }
 }
 
@@ -177,7 +247,25 @@ impl EntityExpansion {
     pub fn from_parts(prefix: String, rules: Vec<SuffixRule>) -> EntityExpansion {
         EntityExpansion {
             prefix,
-            list: Some(Arc::new(PublicSuffixList::from_rules(rules))),
+            list: Some(EntityList::Full(Arc::new(PublicSuffixList::from_rules(rules)))),
+        }
+    }
+
+    /// Builds an expansion sharing an already-constructed serializable [`PublicSuffixList`].
+    pub fn from_list(prefix: String, list: Arc<PublicSuffixList>) -> EntityExpansion {
+        EntityExpansion {
+            prefix,
+            list: Some(EntityList::Full(list)),
+        }
+    }
+
+    /// Builds a lookup-only expansion sharing a compact [`PublicSuffixTrie`].
+    ///
+    /// Lookup-only expansions cannot be inserted into a serializable [`EntityTable`].
+    pub fn from_trie(prefix: String, trie: Arc<PublicSuffixTrie>) -> EntityExpansion {
+        EntityExpansion {
+            prefix,
+            list: Some(EntityList::Lookup(trie)),
         }
     }
 
@@ -186,17 +274,25 @@ impl EntityExpansion {
         self.list.is_some()
     }
 
+    /// True when this expansion retains serializable [`SuffixRule`]s (not lookup-only).
+    pub fn has_rules(&self) -> bool {
+        matches!(self.list, Some(EntityList::Full(_)))
+    }
+
     /// True when both share one expansion (no copy).
     pub fn shares_expansion_with(&self, other: &EntityExpansion) -> bool {
         match (&self.list, &other.list) {
-            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (Some(a), Some(b)) => a.ptr_eq(b),
             _ => false,
         }
     }
 
-    /// The suffix rules it carries, in list order (none when unexpanded).
+    /// The suffix rules it carries, in list order (none when unexpanded or lookup-only).
     pub fn rules(&self) -> &[SuffixRule] {
-        self.list.as_deref().map_or(&[], PublicSuffixList::rules)
+        match &self.list {
+            Some(EntityList::Full(l)) => l.rules(),
+            _ => &[],
+        }
     }
 
     /// The entity before expansion: it covers no name (a rule built without the public suffix
@@ -210,22 +306,19 @@ impl EntityExpansion {
 
     /// Number of suffix rules it carries (what bounds its size).
     pub fn len(&self) -> usize {
-        self.rules().len()
+        self.list.as_ref().map_or(0, |l| l.trie().len())
     }
 
-    /// Heap bytes the expansion's shared lookup structure holds (its `Arc`, the suffix rules and
-    /// their trie; [`PublicSuffixList::memory_usage`]), 0 when unexpanded. Rules linked to it
-    /// share it, so a table counts it once.
+    /// Heap bytes the expansion's shared lookup structure holds (its `Arc`, the compact trie and,
+    /// when retained, the suffix rules), 0 when unexpanded.
+    /// Rules linked to it share it, so a table counts it once.
     pub fn memory_usage(&self) -> usize {
-        self.list.as_deref().map_or(0, |l| {
-            crate::mem::alloc_bytes(16usize.saturating_add(std::mem::size_of::<PublicSuffixList>()))
-                .saturating_add(l.memory_usage())
-        })
+        self.list.as_ref().map_or(0, EntityList::memory_usage)
     }
 
     /// True when it carries no rule.
     pub fn is_empty(&self) -> bool {
-        self.rules().is_empty()
+        self.len() == 0
     }
 
     /// The concrete domains it covers by subdomain semantics: `prefix.S` for each ICANN suffix
@@ -242,10 +335,21 @@ impl EntityExpansion {
     /// unexpanded entity covers none (callers fail safe on [`EntityExpansion::is_expanded`]).
     pub fn covers(&self, labels: &[&[u8]], text: &str, sem: NameSemantics) -> bool {
         match &self.list {
-            Some(l) => entity_covers(&self.prefix, labels, text, sem, l),
+            Some(l) => entity_covers_trie(&self.prefix, labels, text, sem, l.trie()),
             None => false,
         }
     }
+}
+
+/// Heap bytes held by one `Arc<PublicSuffixList>` (its `Arc` allocation plus the list's own).
+pub fn list_memory_usage(list: &PublicSuffixList) -> usize {
+    crate::mem::alloc_bytes(16usize.saturating_add(std::mem::size_of::<PublicSuffixList>()))
+        .saturating_add(list.memory_usage())
+}
+
+/// Heap bytes held by one `Arc<PublicSuffixTrie>` (its `Arc` allocation plus its arrays).
+pub fn trie_memory_usage(trie: &PublicSuffixTrie) -> usize {
+    trie.arc_memory_usage()
 }
 
 /// Most suffix rules one stored expansion may carry (the bundled list has about 9,700 rules in
@@ -270,9 +374,10 @@ pub struct EntityTable {
 }
 
 impl EntityTable {
-    /// Adds an expanded entity (an unexpanded one is ignored).
+    /// Adds a serializable expanded entity (unexpanded and lookup-only expansions are ignored so
+    /// an [`EntityTable`] never serialises an empty rule list).
     pub fn insert(&mut self, e: &EntityExpansion) {
-        if e.is_expanded() {
+        if e.has_rules() {
             self.entities.insert(e.prefix.clone(), e.clone());
         }
     }

@@ -1510,3 +1510,168 @@ fn plan_object_classifies_several_and_staged_for_counts() {
     assert_eq!(c_single.by_mode.get("several"), None);
     assert_eq!(c_single.by_mode.get("staged"), None);
 }
+
+#[test]
+fn planned_frees_never_subtract_shared_entity_trie_still_held_by_another_bundle() {
+    use picket_bundle::alloc::Allowance;
+    use picket_bundle::head::{DOMAINS_BF8, DOMAINS_FST, Manifest, PATTERNS, RICH};
+    use picket_bundle::matcher::{Cold, LoadedParts};
+    use picket_bundle::reader::{HotBaseBlobs, HotShard, PatternsPart, load_rich_within_cached};
+    use picket_bundle::rich::{EntityCache, RichSegment};
+    use picket_rules::psl::PublicSuffixList;
+
+    let psl_text: String = (0..120).map(|i| format!("tld{i:03}\n")).collect();
+    let psl = PublicSuffixList::parse(&psl_text);
+    let cache = EntityCache::new();
+
+    let build_and_load = |name: &str, domain: &str, entity: Option<&str>| {
+        let line = match entity {
+            Some(ent) => format!("||{domain}^$denyallow={ent}.*"),
+            None => format!("||{domain}^"),
+        };
+        let cfg = ParseConfig::new(Format::Adblock, DomainsAs::Subdomains, jiff::Timestamp::now());
+        let mut rules = Vec::new();
+        parse_lines(line.as_bytes(), &cfg, |e| rules.push(e.rule)).unwrap();
+        let compiled = compile_rules(&rules, &CompileOptions::new(BundlePurpose::Block, Some(&psl)));
+        let built = build(&compiled, &BuildOptions::new(name, BundlePurpose::Block)).unwrap();
+        let head_id: Arc<str> = built.head_blob.id.as_str().into();
+        let allowance = Allowance::unlimited();
+        let rich = match built.head.segment(RICH) {
+            Some(id) => load_rich_within_cached(id, &built.blobs[id], &allowance, Some(&cache)).unwrap(),
+            None => Arc::new(RichSegment::empty()),
+        };
+        let mut hot = Vec::new();
+        for s in &built.head.shards {
+            let manifest = built.blobs[&s.base].as_slice();
+            let m = Manifest::from_bytes(manifest).unwrap();
+            let bf8 = built.blobs[&m.files[DOMAINS_BF8].blake3].as_slice();
+            let fst = built.blobs[&m.files[DOMAINS_FST].blake3].clone();
+            let shard = HotShard::load_within(
+                name,
+                Arc::clone(&head_id),
+                built.head.hash_seed,
+                s.base_seq,
+                HotBaseBlobs {
+                    base_id: &s.base,
+                    manifest,
+                    fst,
+                    bf8,
+                },
+                Arc::clone(&rich),
+                &allowance,
+            )
+            .unwrap();
+            hot.push(Arc::new(shard));
+        }
+        let pat_id = built.head.segment(PATTERNS).unwrap();
+        let patterns = PatternsPart::load_within(
+            Arc::clone(&head_id),
+            pat_id,
+            built.blobs[pat_id].as_slice(),
+            picket_bundle::patterns::DEFAULT_BUDGET,
+            Arc::clone(&rich),
+            &allowance,
+        )
+        .unwrap();
+        let bundle = Bundle::assemble(
+            &built.head,
+            head_id,
+            LoadedParts {
+                hot,
+                cold: Cold::None,
+                ip: Vec::new(),
+                patterns,
+            },
+        )
+        .unwrap();
+        (built, bundle)
+    };
+
+    // Active bundles `a` and `b` share the cached entity trie for `corp.*`.
+    let (a_built, a_bundle) = build_and_load("a", "a.example", Some("corp"));
+    let (b_built, b_bundle) = build_and_load("b", "b.example", Some("corp"));
+    // Replacement head for `a` changes hash_seed (forcing WholeStep) and drops the entity.
+    let (mut a_new_built, _) = build_and_load("a", "a2.example", None);
+    a_new_built.head.hash_seed = a_built.head.hash_seed.wrapping_add(1);
+
+    let shared_trie =
+        a_bundle.memory_usage() + b_bundle.memory_usage() - Bundle::memory_of([&a_bundle, &b_bundle]);
+    assert!(shared_trie > 0);
+    let a_exclusive =
+        to_u64(Bundle::memory_of([&a_bundle, &b_bundle]).saturating_sub(b_bundle.memory_usage()));
+
+    let mut w = World::default();
+    let a_old_id = a_built.head_blob.id.clone();
+    let b_old_id = b_built.head_blob.id.clone();
+    let a_new_id = "head-a-new".to_owned();
+    w.know(&a_built, &a_old_id);
+    w.know(&b_built, &b_old_id);
+    w.know(&a_new_built, &a_new_id);
+    w.active.insert("a".into(), Arc::new(a_bundle));
+    w.active.insert("b".into(), Arc::new(b_bundle));
+    w.running.insert("a".into(), a_old_id);
+    w.running.insert("b".into(), b_old_id);
+
+    let home = policy(&[("home", profile(&[], &["a", "b"]))], 64);
+    w.config(&home);
+
+    // 1. Normal plan: `a` changes hash_seed (staged whole replacement) and `b` is dropped at
+    // phase 3; total phase-3 frees must equal `plan.start` without double-subtracting the shared
+    // entity trie.
+    let t = target(&home, &[("a", &a_new_id)]);
+    let plan = w.plan(&t);
+    assert_eq!(plan.outcome, Outcome::Normal);
+    assert_eq!(plan.modes["b"], Mode::Dropped);
+    let total_frees: u64 = plan.steps.iter().map(|st| st.frees).sum();
+    assert_eq!(
+        total_frees, plan.start,
+        "staged + dropped frees must count the shared entity trie once"
+    );
+
+    // 2. Degraded WholeStep on `a` (runs in tier 2 before `b` drops at phase 3): replacing `a`
+    // must free only `a`'s exclusive bytes (NOT the shared trie still owned by `b`), and phase 3
+    // (`b` dropped) frees the remaining memory (`b`'s exclusive + shared trie).
+    let s = Start {
+        target: &t,
+        old: w.old.as_ref(),
+        active: &w.active,
+        heads: &w.heads,
+        sets: &w.sets,
+        set_heads: &w.set_heads,
+        cold_ok: false,
+        outside: 0,
+        waitable: 0,
+        leftover: false,
+        step_by_step: false,
+        split_staged: false,
+    };
+    let item_a = Item {
+        id: "a".into(),
+        head_id: a_new_id.as_str().into(),
+        head: &w.heads[&a_new_id],
+        cur: Some(&*w.active["a"]),
+        layer: Layer::None,
+    };
+    let ctx = Ctx {
+        s: &s,
+        items: vec![item_a],
+    };
+    let mut modes = BTreeMap::new();
+    modes.insert("a".into(), Mode::WholeStep(vec![StageReason::HashSeed]));
+    modes.insert("b".into(), Mode::Dropped);
+    let steps = sequence(&ctx, &modes, Shape::Degraded);
+    let whole_step = steps
+        .iter()
+        .find(|st| st.bundle.as_deref() == Some("a") && st.kind == Some(StepKind::Whole))
+        .expect("whole step for a");
+    assert_eq!(
+        whole_step.frees, a_exclusive,
+        "replacing a must not subtract shared trie held by b"
+    );
+    let phase3 = steps.last().expect("phase 3 step");
+    assert_eq!(
+        whole_step.frees + phase3.frees,
+        plan.start,
+        "total planned frees across whole step + phase 3 must equal start"
+    );
+}

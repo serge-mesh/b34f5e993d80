@@ -800,4 +800,81 @@ fn a_retained_version_counts_only_what_it_no_longer_shares() {
     );
     assert_eq!(bundle_decision(&union, &pages, &b).outcome, Outcome::None);
     assert_eq!(n.previous_bytes(), 0);
+    assert_eq!(n.transient_bytes(), 0);
+    assert_eq!(union.transient_bytes(), union.previous_bytes());
+}
+
+#[test]
+fn transient_bytes_counts_shared_layer_and_previous_accurately() {
+    let old = built(&["||a.example^", "@@||ok.a.example^"]);
+    let (base, _) = load(&old.head, &old.blobs);
+    let ov = overrides(&old).expect("load overrides");
+
+    let layered = base
+        .with_layer_of(&old.head, id(&old), vec![ov])
+        .expect("attach layer");
+    // Retain `layered` as `previous` on a bundle that also carries the exact same `OverridesPart`
+    // in its own layer: removing only one leaves the shared `OverridesPart` live in the other,
+    // while removing both at config swap frees it.
+    let both = layered.with_previous(Arc::new(layered.clone()));
+    let expected = both.memory_usage() - both.without_overrides().without_previous().memory_usage();
+    assert!(expected > 0);
+    assert_eq!(both.transient_bytes(), expected);
+}
+
+#[test]
+fn overrides_allocations_sum_matches_memory_usage_and_dedups_entities() {
+    use picket_bundle::rich::EntityCache;
+    use std::collections::HashMap;
+
+    let b1 = built(&[
+        "||block.example^",
+        "@@||ok.example^",
+        "@@||192.0.2.1^",
+        "@@||allow.example^$denyallow=google.*",
+    ]);
+    let b2 = built(&[
+        "||other.example^",
+        "@@||ok2.example^",
+        "@@||allow2.example^$denyallow=google.*",
+    ]);
+
+    let cache = EntityCache::new();
+    let o1 = b1.head.overrides.as_ref().expect("b1 overrides");
+    let o2 = b2.head.overrides.as_ref().expect("b2 overrides");
+    let ov1 = OverridesPart::load_within_cached(
+        id(&b1),
+        o1,
+        &b1.blobs[&o1.blob],
+        b1.head.hash_seed,
+        &Allowance::unlimited(),
+        Some(&cache),
+    )
+    .expect("load ov1");
+    let ov2 = OverridesPart::load_within_cached(
+        id(&b2),
+        o2,
+        &b2.blobs[&o2.blob],
+        b2.head.hash_seed,
+        &Allowance::unlimited(),
+        Some(&cache),
+    )
+    .expect("load ov2");
+
+    // `OverridesPart::allocations` must account for every byte of `memory_usage()` without
+    // pointer-key collision between `Arc<OverridesData>` and its embedded `RichSegment`.
+    let mut seen1 = HashMap::new();
+    ov1.allocations(&mut seen1);
+    assert_eq!(seen1.values().sum::<usize>(), ov1.memory_usage());
+
+    // Two `OverridesPart`s sharing a cached entity trie count that trie once in their union.
+    let mut combined = HashMap::new();
+    ov1.allocations(&mut combined);
+    ov2.allocations(&mut combined);
+    let union_bytes: usize = combined.values().sum();
+    assert!(
+        union_bytes < ov1.memory_usage() + ov2.memory_usage(),
+        "shared entity trie must be deduplicated: union {union_bytes}, sum {}",
+        ov1.memory_usage() + ov2.memory_usage()
+    );
 }

@@ -107,7 +107,7 @@ use picket_bundle::head::{Head, IpShardRef, PATTERNS, RICH, ShardRef};
 use picket_bundle::matcher::{Bundle, Cold, ColdPart};
 use picket_bundle::overrides::OverridesPart;
 use picket_bundle::reader::{ColdShard, HotShard, IpShard};
-use picket_bundle::rich::RichSegment;
+use picket_bundle::rich::{EntityCache, RichSegment};
 use picket_bundle::verdict::VerdictSet;
 
 use crate::dns::filter::ActiveBundles;
@@ -259,12 +259,11 @@ fn outcome(e: StepError) -> Activation {
 /// The cold part a head's cold phase started from: (the head, the part).
 type ColdBase = (Arc<str>, Arc<ColdPart>);
 
-/// What phase 3 drops from one bundle (#153 §3.5): its layer's files, its retained version, and
-/// their bytes, lingering while queries hold them.
+/// What phase 3 drops from one bundle (#153 §3.5): its layer's files and its retained version,
+/// lingering while queries hold them.
 type Dropped = (
     Vec<Weak<picket_bundle::overrides::OverridesData>>,
     Option<Weak<Bundle>>,
-    usize,
 );
 
 /// How [`BundleManager::swap_inner`] updates `ActiveState.attempt_id` (#153 §4).
@@ -287,6 +286,7 @@ pub struct BundleManager {
     record: Mutex<Record>,
     heads: Mutex<HeadCache>,
     rich: Mutex<HashMap<String, Weak<RichSegment>>>,
+    entities: Arc<EntityCache>,
     verified: Mutex<HashSet<String>>,
     progress: ArcSwap<Progress>,
     sets: ArcSwap<HashMap<String, Arc<verdicts::ActiveSet>>>,
@@ -459,8 +459,156 @@ struct Working {
     held: Vec<Held>,
 }
 
-/// A replaced part a batch's publication waits for, and the bytes it frees.
-type Held = (Weak<dyn std::any::Any + Send + Sync>, usize);
+/// Dynamic collector adding a live lingering part's allocations by pointer address to `seen`.
+type AllocCollector = Arc<dyn Fn(&mut HashMap<*const (), usize>) + Send + Sync>;
+
+/// Sum of unique allocation sizes recorded in `seen`.
+fn alloc_sum(seen: &HashMap<*const (), usize>) -> usize {
+    seen.values().fold(0usize, |n, b| n.saturating_add(*b))
+}
+
+/// Adds running-only bundles and the active version of `bundle` (when it stays resident beside the
+/// candidate) into `fixed_seen` or `evictable`, returning the diagnostic `(name, marginal_bytes)`
+/// list of bundles pinned by the running config for [`peak_over_budget`].
+fn add_serving_peak<'a>(
+    bundle: &str,
+    bundle_runs: bool,
+    active_bundle: Option<&'a Bundle>,
+    serving: ServingPeak<'a>,
+    running_only: &[(Arc<str>, &'a Bundle)],
+    fixed_seen: &mut HashMap<*const (), usize>,
+    evictable: &mut Vec<(Arc<str>, &'a Bundle)>,
+) -> Vec<(Arc<str>, usize)> {
+    let mut held: Vec<(Arc<str>, usize)> = Vec::with_capacity(running_only.len() + 1);
+    for (k, b) in running_only {
+        let before = alloc_sum(fixed_seen);
+        b.allocations(fixed_seen);
+        held.push((Arc::clone(k), alloc_sum(fixed_seen).saturating_sub(before)));
+    }
+    match serving {
+        ServingPeak::Replaced => {}
+        ServingPeak::Beside(s) => {
+            let before = alloc_sum(fixed_seen);
+            s.allocations(fixed_seen);
+            let resident = alloc_sum(fixed_seen).saturating_sub(before);
+            if resident > 0 && bundle_runs {
+                held.push((bundle.into(), resident));
+            }
+        }
+        ServingPeak::Whole => {
+            if let Some(s) = active_bundle {
+                if bundle_runs {
+                    let before = alloc_sum(fixed_seen);
+                    s.allocations(fixed_seen);
+                    let resident = alloc_sum(fixed_seen).saturating_sub(before);
+                    if resident > 0 {
+                        held.push((bundle.into(), resident));
+                    }
+                } else {
+                    evictable.push((bundle.into(), s));
+                }
+            }
+        }
+    }
+    held
+}
+
+/// A replaced part or bundle whose live allocations can be collected dynamically while a stuck
+/// query still holds it past `wait_freed`.
+trait LingeringAlloc: Send + Sync + 'static {
+    fn collect_allocations(&self, seen: &mut HashMap<*const (), usize>);
+}
+
+impl LingeringAlloc for Bundle {
+    fn collect_allocations(&self, seen: &mut HashMap<*const (), usize>) {
+        self.allocations(seen);
+    }
+}
+
+impl LingeringAlloc for HotShard {
+    fn collect_allocations(&self, seen: &mut HashMap<*const (), usize>) {
+        self.allocations(seen);
+    }
+}
+
+impl LingeringAlloc for IpShard {
+    fn collect_allocations(&self, seen: &mut HashMap<*const (), usize>) {
+        self.allocations(seen);
+    }
+}
+
+impl LingeringAlloc for picket_bundle::patterns::PatternSegment {
+    fn collect_allocations(&self, seen: &mut HashMap<*const (), usize>) {
+        seen.insert(std::ptr::from_ref(self).cast(), self.memory_usage());
+    }
+}
+
+impl LingeringAlloc for ColdPart {
+    fn collect_allocations(&self, seen: &mut HashMap<*const (), usize>) {
+        self.allocations(seen);
+    }
+}
+
+/// A replaced part a batch's publication waits for, with a dynamic collector for lingering
+/// accounting if it outlives `wait_freed`.
+#[derive(Clone)]
+struct Held {
+    weak: Weak<dyn std::any::Any + Send + Sync>,
+    collect: AllocCollector,
+}
+
+impl Held {
+    fn of<T: LingeringAlloc>(w: Weak<T>) -> Self {
+        let w_collect = w.clone();
+        Self {
+            weak: w,
+            collect: Arc::new(move |seen| {
+                if let Some(arc) = w_collect.upgrade() {
+                    arc.collect_allocations(seen);
+                }
+            }),
+        }
+    }
+
+    fn of_patterns(patterns: Weak<picket_bundle::patterns::PatternSegment>, rich: Weak<RichSegment>) -> Self {
+        let p_collect = patterns.clone();
+        Self {
+            weak: patterns,
+            collect: Arc::new(move |seen| {
+                if let Some(p) = p_collect.upgrade() {
+                    p.collect_allocations(seen);
+                }
+                if let Some(r) = rich.upgrade() {
+                    r.allocations(seen);
+                }
+            }),
+        }
+    }
+
+    fn is_held(&self) -> bool {
+        self.weak.strong_count() > 0
+    }
+}
+
+/// What [`BundleManager::fit_bytes`] checks against the budgets: an already-built candidate
+/// bundle (whose allocations deduplicate against active and staged bundles), or the pre-fetch
+/// hint estimates of a whole head ([`load::admit_whole`]).
+pub(super) enum FitCandidate<'a> {
+    Built(&'a Bundle),
+    WholeHint { ram: usize, transient: usize },
+}
+
+/// How the active version of `bundle` itself counts in a step's peak memory.
+pub(super) enum ServingPeak<'a> {
+    /// Swapped out in place by a single-part first step: not counted beside the candidate.
+    Replaced,
+    /// Stays resident beside the candidate (staged build or multi-shard hot group) and cannot be
+    /// evicted ahead of the swap.
+    Beside(&'a Bundle),
+    /// Whole head replacing the active bundle: stays resident beside the candidate and may be
+    /// evicted ahead of the swap when the running config does not name `bundle`.
+    Whole,
+}
 
 /// A bundle the object's plan runs ([`BundleManager::run_plan`]).
 enum Run {
@@ -575,20 +723,12 @@ impl Unlayered {
     }
 }
 
-/// A replaced part past its `wait_freed` deadline.
+/// A replaced part past its `wait_freed` deadline: collects its live allocations dynamically so
+/// allocations shared with active bundles (such as cached entity tries) count once while shared
+/// and count as lingering automatically if the active owner is later replaced while still held.
 struct Lingering {
     held: Box<dyn Fn() -> bool + Send + Sync>,
-    bytes: usize,
-}
-
-/// How a part still held past its `wait_freed` deadline is counted from then on: each byte once.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum PastDeadline {
-    /// As a lingering part ([`Lingering`]).
-    Linger,
-    /// As a retired verdict directory, which the directory tracker already counts until its
-    /// readers release it.
-    Retired,
+    collect: AllocCollector,
 }
 
 /// What a move to the SSD placed there.
@@ -713,20 +853,6 @@ fn peak_over_budget(cfg: &EdgeConfig, peak: usize, held: &[(Arc<str>, usize)]) -
         ));
     }
     StepError::permanent("budget", reason)
-}
-
-/// The bytes `before` holds that `after` doesn't, each allocation once: what the parts a swap
-/// replaced free once the queries holding them end. Measured, not planned: a continuation that
-/// fell back to a fresh base frees the whole shard it replaced, not only its overlay, and a
-/// `rich.json` is freed with the last part that read it.
-fn freed_by(before: &Bundle, after: &Bundle) -> usize {
-    let mut old = HashMap::new();
-    before.allocations(&mut old);
-    let mut new = HashMap::new();
-    after.allocations(&mut new);
-    old.iter()
-        .filter(|(k, _)| !new.contains_key(*k))
-        .fold(0usize, |n, (_, b)| n.saturating_add(*b))
 }
 
 /// The names of what `run` undoes, the last first.
@@ -937,6 +1063,7 @@ impl BundleManager {
             record: Mutex::new(Record::default()),
             heads: Mutex::new(HeadCache::default()),
             rich: Mutex::new(HashMap::new()),
+            entities: Arc::new(EntityCache::new()),
             verified: Mutex::new(HashSet::new()),
             progress: ArcSwap::from_pointee(Progress::default()),
             sets: ArcSwap::from_pointee(HashMap::new()),
@@ -1156,6 +1283,10 @@ impl BundleManager {
         g.insert(id.to_owned(), Arc::downgrade(r));
     }
 
+    pub(crate) fn entity_cache(&self) -> Arc<EntityCache> {
+        Arc::clone(&self.entities)
+    }
+
     pub(crate) fn page_verified(&self, id: &str) -> bool {
         self.verified
             .lock()
@@ -1369,75 +1500,82 @@ impl BundleManager {
     /// be freed (bundles.md §6 "Activation"), however long the queries holding it take, up to
     /// `wait_freed` ([`WAIT_FREED_MAX`]); past that the part is taken to be held by a stuck query
     /// and the swap goes ahead, with a warning naming `what`.
-    /// A part still held then counts as resident (its `bytes`) until it is freed, so the next
-    /// step is planned with it (#153 §5.2).
-    async fn wait_freed<T: Send + Sync + 'static>(&self, w: Weak<T>, what: &str, bytes: usize) {
-        self.wait_all_freed(&[(w, bytes)], what).await;
+    /// A part still held then counts as lingering until it is freed, with its live unshared
+    /// allocations recomputed against active bundles so the next step is planned with it
+    /// (#153 §5.2).
+    async fn wait_freed<T: LingeringAlloc>(&self, edge: &Edge, w: Weak<T>, what: &str) {
+        self.wait_all_freed(edge, vec![Held::of(w)], what).await;
     }
 
     /// After a step's swap: holds the part it replaced for its batch's publication to wait for
     /// (a staged build's is waited for after phase 3).
-    fn after_swap<T: Send + Sync + 'static>(
-        held: &mut Vec<Held>,
-        publish: Publish,
-        w: Weak<T>,
-        bytes: usize,
-    ) {
+    fn after_swap<T: LingeringAlloc>(held: &mut Vec<Held>, publish: Publish, w: Weak<T>) {
         match publish {
-            Publish::Batch => held.push((w, bytes)),
+            Publish::Batch => held.push(Held::of(w)),
             Publish::Staged => {}
         }
     }
 
-    /// [`Self::wait_freed`] for parts swapped at once, each with its bytes: one deadline for all
-    /// of them. Past it, each part still held counts its own bytes until it is freed.
-    async fn wait_all_freed<T: ?Sized + Send + Sync + 'static>(
-        &self,
-        parts: &[(Weak<T>, usize)],
-        what: &str,
-    ) {
-        self.wait_until_freed(parts, what, PastDeadline::Linger).await;
-    }
-
-    /// [`Self::wait_all_freed`] for verdict directories: one still held past the deadline is
-    /// already counted as retired until its readers release it ([`Self::retired_directory_bytes`]),
-    /// so it isn't counted again as a lingering part.
-    async fn wait_directories_freed<T: Send + Sync + 'static>(&self, parts: &[(Weak<T>, usize)], what: &str) {
-        self.wait_until_freed(parts, what, PastDeadline::Retired).await;
-    }
-
-    async fn wait_until_freed<T: ?Sized + Send + Sync + 'static>(
-        &self,
-        parts: &[(Weak<T>, usize)],
-        what: &str,
-        past: PastDeadline,
-    ) {
+    /// [`Self::wait_freed`] for parts swapped at once: one deadline for all of them. Past it,
+    /// each part still held is recorded as [`Lingering`] so its live allocations beyond active
+    /// bundles count as resident until freed, and returns the unshared bytes still held at the
+    /// deadline.
+    async fn wait_all_freed(&self, edge: &Edge, parts: Vec<Held>, what: &str) -> usize {
         let start = tokio::time::Instant::now();
         let mut pause = Duration::from_millis(5);
-        while parts.iter().any(|(w, _)| w.strong_count() > 0) {
+        while parts.iter().any(Held::is_held) {
             if start.elapsed() >= self.tuning.wait_freed {
-                let held: Vec<(Weak<T>, usize)> = parts
-                    .iter()
-                    .filter(|(w, _)| w.strong_count() > 0)
-                    .cloned()
-                    .collect();
-                let bytes = held.iter().fold(0usize, |n, (_, b)| n.saturating_add(*b));
+                let still_held: Vec<Held> = parts.into_iter().filter(Held::is_held).collect();
+                let mut base = self.active_allocations(edge);
+                let _ = self.entities.allocations(&mut base);
+                let base_bytes = alloc_sum(&base);
+                for h in &still_held {
+                    (h.collect)(&mut base);
+                }
+                let bytes = alloc_sum(&base).saturating_sub(base_bytes);
                 tracing::warn!(
                     "{what} is still held {} s after it was replaced (a stuck query?): the next \
                      swap goes ahead, counting the {} MiB still held as in use",
                     start.elapsed().as_secs(),
                     bytes.div_ceil(MIB)
                 );
-                if past == PastDeadline::Linger {
-                    // Each part on its own: one freed stops counting while others are held.
-                    let mut g = self.lingering.lock().unwrap_or_else(|p| p.into_inner());
-                    for (w, bytes) in held {
-                        g.push(Lingering {
-                            held: Box::new(move || w.strong_count() > 0),
-                            bytes,
-                        });
-                    }
+                let mut g = self
+                    .lingering
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                for h in still_held {
+                    let weak = h.weak;
+                    g.push(Lingering {
+                        held: Box::new(move || weak.strong_count() > 0),
+                        collect: h.collect,
+                    });
                 }
+                return bytes;
+            }
+            tokio::time::sleep(pause).await;
+            pause = (pause * 2).min(Duration::from_millis(100));
+        }
+        0
+    }
+
+    /// [`Self::wait_all_freed`] for verdict directories: one still held past the deadline is
+    /// already counted as retired until its readers release it ([`Self::retired_directory_bytes`]),
+    /// so it isn't counted again as a lingering part.
+    async fn wait_directories_freed<T: Send + Sync + 'static>(&self, parts: &[(Weak<T>, usize)], what: &str) {
+        let start = tokio::time::Instant::now();
+        let mut pause = Duration::from_millis(5);
+        while parts.iter().any(|(w, _)| w.strong_count() > 0) {
+            if start.elapsed() >= self.tuning.wait_freed {
+                let bytes = parts
+                    .iter()
+                    .filter(|(w, _)| w.strong_count() > 0)
+                    .fold(0usize, |n, (_, b)| n.saturating_add(*b));
+                tracing::warn!(
+                    "{what} is still held {} s after it was replaced (a stuck query?): the next \
+                     swap goes ahead, counting the {} MiB still held as in use",
+                    start.elapsed().as_secs(),
+                    bytes.div_ceil(MIB)
+                );
                 return;
             }
             tokio::time::sleep(pause).await;
@@ -1445,44 +1583,78 @@ impl BundleManager {
         }
     }
 
-    /// Bytes of replaced parts still held past their deadline.
-    fn lingering_bytes(&self) -> usize {
-        let mut g = self.lingering.lock().unwrap_or_else(|p| p.into_inner());
-        g.retain(|l| (l.held)());
-        g.iter().fold(0usize, |n, l| n.saturating_add(l.bytes))
+    /// Collects every allocation currently held by the active bundles, keyed by address.
+    fn active_allocations(&self, edge: &Edge) -> HashMap<*const (), usize> {
+        let ab = edge.active().bundles.clone();
+        let mut seen = HashMap::new();
+        for b in ab.bundles.values() {
+            b.allocations(&mut seen);
+        }
+        seen
     }
 
-    /// The memory the bundle budget holds now (#153 §5.2): every active bundle (shared
-    /// allocations once), the running verdict directories, retired ones readers still hold, and
-    /// replaced parts past their deadline.
+    /// Bytes of replaced parts still held past their deadline that are not already in `base`
+    /// (typically active plus staged bundles). Shared allocations such as cached entity tries are
+    /// excluded while an active owner holds them and counted automatically if that owner is later
+    /// replaced while the lingering part is still held.
+    fn lingering_bytes_beyond(&self, base: &HashMap<*const (), usize>) -> usize {
+        let mut g = self
+            .lingering
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        g.retain(|l| (l.held)());
+        if g.is_empty() {
+            return 0;
+        }
+        let mut all = base.clone();
+        for l in g.iter() {
+            (l.collect)(&mut all);
+        }
+        alloc_sum(&all).saturating_sub(alloc_sum(base))
+    }
+
+    /// Bytes of replaced parts still held past their deadline beyond the currently active bundles
+    /// and entity cache allocations (matching [`Self::resident`] so cache-owned prefixes never
+    /// inflate reader-releasable lingering bytes).
+    fn lingering_bytes(&self, edge: &Edge) -> usize {
+        let mut base = self.active_allocations(edge);
+        let _ = self.entities.allocations(&mut base);
+        self.lingering_bytes_beyond(&base)
+    }
+
+    /// The memory the bundle budget holds now (#153 §5.2): every active, staged, and pending
+    /// bundle plus entity cache prefixes and tables (shared allocations once), the running verdict
+    /// directories, retired ones readers still hold, and replaced parts past their deadline beyond
+    /// active/staged allocations.
     fn resident(&self, edge: &Edge) -> usize {
-        let ab = edge.active().bundles.clone();
-        let bundles = Bundle::memory_of(ab.bundles.values().map(|b| &**b));
+        let mut seen = self.active_allocations(edge);
+        self.collect_staged_allocations(None, &mut seen);
+        let cache_tables = self.entities.allocations(&mut seen);
+        let bundles = alloc_sum(&seen).saturating_add(cache_tables);
+        let lingering = self.lingering_bytes_beyond(&seen);
         let running = self.running_directory_bytes();
         bundles
             .saturating_add(running)
             .saturating_add(self.retired_directory_bytes(running))
-            .saturating_add(self.lingering_bytes())
-            .saturating_add(self.staged_bytes(edge, None))
+            .saturating_add(lingering)
     }
 
-    /// The bytes the staged group built so far holds beyond the active bundles, `except`'s own
-    /// version left out (#153 §3.5): resident beside the old until phase 3.
-    fn staged_bytes(&self, edge: &Edge, except: Option<&str>) -> usize {
-        let g = self.staged.lock().unwrap_or_else(|p| p.into_inner());
-        let q = self.pending.lock().unwrap_or_else(|p| p.into_inner());
-        let mut held = g
-            .iter()
-            .chain(q.iter())
-            .filter(|(k, _)| Some(k.as_str()) != except)
-            .peekable();
-        if held.peek().is_none() {
-            return 0;
+    /// Adds the allocations of the staged and pending versions built so far (`except` omitted) to
+    /// `seen` so shared allocations count once beside the active bundles (#153 §3.5).
+    fn collect_staged_allocations(&self, except: Option<&str>, seen: &mut HashMap<*const (), usize>) {
+        let g = self
+            .staged
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let q = self
+            .pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for (k, b) in g.iter().chain(q.iter()) {
+            if Some(k.as_str()) != except {
+                b.allocations(seen);
+            }
         }
-        let ab = edge.active().bundles.clone();
-        let active = Bundle::memory_of(ab.bundles.values().map(|b| &**b));
-        let with = Bundle::memory_of(ab.bundles.values().map(|b| &**b).chain(held.map(|(_, b)| &**b)));
-        with.saturating_sub(active)
     }
 
     /// Keeps `b` as `bundle`'s staged version (#153 §3.5), built while the old one serves.
@@ -1631,7 +1803,7 @@ impl BundleManager {
     /// deadline: what the next step is planned from (#153 §5.2, §3.5 "Freeing"), and what
     /// `status` and heartbeats show beside the process's RSS (#56).
     pub fn accounted(&self, edge: &Edge) -> (usize, usize) {
-        (self.resident(edge), self.lingering_bytes())
+        (self.resident(edge), self.lingering_bytes(edge))
     }
 
     /// Holds `provider`'s running verdict set as a lookup reading it does, until the returned
@@ -1985,17 +2157,19 @@ impl BundleManager {
         candidate: &Bundle,
         shared: bool,
     ) -> Result<(), StepError> {
-        // A layer and a union's retained version are in the peak only (#153 §3.2, §3.5).
-        let transient = candidate.layer_bytes().saturating_add(candidate.previous_bytes());
         let cold_ok = store::cold_root(edge).is_some();
+        let serving = if shared {
+            ServingPeak::Replaced
+        } else {
+            ServingPeak::Whole
+        };
         self.fit_bytes(
             edge,
             cfg,
             bundle,
-            candidate.memory_usage().saturating_sub(transient),
+            FitCandidate::Built(candidate),
             self.target_overlays(cfg, bundle, candidate, cold_ok),
-            shared.then_some(0),
-            transient,
+            serving,
         )
         .await
     }
@@ -2010,19 +2184,18 @@ impl BundleManager {
         candidate: &Bundle,
     ) -> Result<(), StepError> {
         let serving = edge.active().bundles.get(bundle).cloned();
-        let replaced = serving.map_or(0, |s| {
-            Bundle::memory_of([&*s, candidate]).saturating_sub(candidate.memory_usage())
-        });
-        let transient = candidate.layer_bytes().saturating_add(candidate.previous_bytes());
         let cold_ok = store::cold_root(edge).is_some();
+        let peak = match serving.as_deref() {
+            Some(s) => ServingPeak::Beside(s),
+            None => ServingPeak::Replaced,
+        };
         self.fit_bytes(
             edge,
             cfg,
             bundle,
-            candidate.memory_usage().saturating_sub(transient),
+            FitCandidate::Built(candidate),
             self.target_overlays(cfg, bundle, candidate, cold_ok),
-            Some(replaced),
-            transient,
+            peak,
         )
         .await
     }
@@ -2085,16 +2258,13 @@ impl BundleManager {
         }
     }
 
-    /// Keeps an activation within its budgets (edge.md §17; bundles.md §6 "Activation"). `bundle`
-    /// is to hold `mem` bytes with `overlays` bytes of overlays (a whole head: what has loaded so
-    /// far); `shared`: `Some` when the candidate shares its unchanged parts with the active
-    /// `bundle` (a step), so the active one isn't counted on top, only the bytes given of the parts
-    /// the step swaps out at once (resident until the queries holding them end: in the peak, not
-    /// the steady state); `None` for a whole head. `transient`: bytes in the peak only (a whole
-    /// head's largest `scratch` and verify tolerance at admission, [`load::admit_whole`], or the
-    /// candidate's activation layer, which the config swap drops).
+    /// Keeps an activation within its budgets (edge.md §17; bundles.md §6 "Activation").
+    /// Deduplicates shared allocations (such as cached entity tries and shared shards) across
+    /// active, staged, pending, lingering, and candidate bundles via pointer-keyed allocation
+    /// unions.
     ///
-    /// - **Steady state:** the bundles the target config keeps plus the candidate within
+    /// - **Steady state:** the bundles the target config keeps plus the candidate (each without
+    ///   its activation layer or retained union version) plus entity cache metadata within
     ///   `bundle_budget_mib`, and their overlays (the others' as the target leaves them,
     ///   [`Self::target_overlays`]) plus the target's verdict sets' within `overlay_budget_mib`
     ///   (what core checked, bundles.md §2 "Budget"); else the step fails at stage `budget`.
@@ -2104,73 +2274,71 @@ impl BundleManager {
     ///   a whole head of a bundle the running config doesn't name, the version it replaces; each
     ///   is waited on until freed (bounded). What the running config names stays (#70); a peak
     ///   still over the budget fails the step at stage `budget` with what would make it fit.
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "the candidate's sizes, what it shares, and its transient peak"
-    )]
     async fn fit_bytes(
         &self,
         edge: &Edge,
         cfg: &Desired,
         bundle: &str,
-        mem: usize,
+        candidate: FitCandidate<'_>,
         overlays: usize,
-        shared: Option<usize>,
-        transient: usize,
+        serving: ServingPeak<'_>,
     ) -> Result<(), StepError> {
         let budget = (cfg.memory.bundle_budget_mib as usize).saturating_mul(MIB);
         let ob = (cfg.memory.overlay_budget_mib as usize).saturating_mul(MIB);
         // What the running config names is its policy until the target is live (#70).
-        let running = edge.active().config.clone();
-        let runs = |k: &str| running.as_ref().is_some_and(|c| c.bundles.contains_key(k));
+        let running_cfg = edge.active().config.clone();
+        let runs = |k: &str| running_cfg.as_ref().is_some_and(|c| c.bundles.contains_key(k));
         let cold_ok = store::cold_root(edge).is_some();
         let (peak, evict) = {
             let ab = edge.active().bundles.clone();
-            let mut total = mem;
+            let mut steady_seen = HashMap::new();
+            let mut fixed_seen = HashMap::new();
             let mut ov = overlays;
-            // Replaced parts still held past their deadline: in the peak until freed, and waited
-            // for like retired directories (#153 §5.2).
-            let lingering = self.lingering_bytes();
-            // The staged group built so far, beside the bundles it replaces at phase 3.
-            let staged = self.staged_bytes(edge, Some(bundle));
-            let mut peak = mem
-                .saturating_add(transient)
-                .saturating_add(lingering)
-                .saturating_add(staged);
-            let mut dropped: Vec<(Arc<str>, usize)> = Vec::new();
-            // Bundles held for the running config that the target drops or replaces whole.
-            let mut held: Vec<(Arc<str>, usize)> = Vec::new();
-            let mut own = 0usize;
+            let (scalar_steady, scalar_peak) = match candidate {
+                FitCandidate::Built(c) => {
+                    c.without_overrides()
+                        .without_previous()
+                        .allocations(&mut steady_seen);
+                    c.allocations(&mut fixed_seen);
+                    (0, 0)
+                }
+                FitCandidate::WholeHint { ram, transient } => (ram, ram.saturating_add(transient)),
+            };
+            self.collect_staged_allocations(Some(bundle), &mut fixed_seen);
+            let mut evictable: Vec<(Arc<str>, &Bundle)> = Vec::new();
+            let mut running_only: Vec<(Arc<str>, &Bundle)> = Vec::new();
             for (k, b) in &ab.bundles {
-                let m = b.memory_usage();
                 if **k == *bundle {
-                    if shared.is_none() {
-                        own = m;
-                    }
-                } else if cfg.bundles.contains_key(&**k) {
+                    continue;
+                }
+                if cfg.bundles.contains_key(&**k) {
                     // A layer and a retained version are in the peak only (#153 §3.2, §3.5).
-                    total = total.saturating_add(
-                        m.saturating_sub(b.layer_bytes())
-                            .saturating_sub(b.previous_bytes()),
-                    );
+                    b.without_overrides()
+                        .without_previous()
+                        .allocations(&mut steady_seen);
                     ov = ov.saturating_add(self.target_overlays(cfg, k, b, cold_ok));
-                    peak = peak.saturating_add(m);
+                    b.allocations(&mut fixed_seen);
+                } else if runs(k) {
+                    running_only.push((Arc::clone(k), &**b));
                 } else {
-                    if runs(k) {
-                        held.push((Arc::clone(k), m));
-                    } else {
-                        dropped.push((Arc::clone(k), m));
-                    }
-                    peak = peak.saturating_add(m);
+                    evictable.push((Arc::clone(k), &**b));
                 }
             }
+            let steady_cache_tables = self.entities.allocations(&mut steady_seen);
+            let peak_cache_tables = self.entities.allocations(&mut fixed_seen);
             let running = self.sets.load();
             let running_bytes = running
                 .values()
                 .fold(0usize, |n, s| n.saturating_add(s.set.index_bytes()));
             let retired = self.retired_directory_bytes(running_bytes);
-            peak = peak.saturating_add(running_bytes).saturating_add(retired);
-            let targets = self.target_dirs.lock().unwrap_or_else(|p| p.into_inner()).clone();
+            let mut total = alloc_sum(&steady_seen)
+                .saturating_add(scalar_steady)
+                .saturating_add(steady_cache_tables);
+            let targets = self
+                .target_dirs
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
             for (p, s) in running.iter() {
                 if cfg.verdict_sets.contains_key(p) {
                     // The directory the target moves to when its plan knows it: a set that
@@ -2199,44 +2367,20 @@ impl BundleManager {
                     ),
                 ));
             }
-            // The active bundle a whole head replaces, or the parts of it a step swaps out at
-            // once (only the former can be unloaded ahead of the swap).
-            let resident = own.saturating_add(shared.unwrap_or(0));
-            peak = peak.saturating_add(resident);
-            if resident > 0 && runs(bundle) {
-                held.push((bundle.into(), resident));
-            }
-            // Memory is short: what nothing runs with goes first, then the replaced version when
-            // the running config doesn't name it.
-            let mut evict: Vec<Arc<str>> = Vec::new();
-            let mut left = peak;
-            for (k, m) in dropped {
-                if left <= budget {
-                    break;
-                }
-                left -= m;
-                evict.push(k);
-            }
-            if left > budget && own > 0 && !runs(bundle) {
-                left -= own;
-                evict.push(bundle.into());
-            }
-            if left > budget {
-                if left.saturating_sub(retired).saturating_sub(lingering) <= budget {
-                    return Err(StepError::retry(
-                        "budget",
-                        format!(
-                            "bundles would peak at {} MiB, over bundle_budget_mib {}, until readers \
-                             release {} MiB of replaced verdict directories and parts; retrying",
-                            left.div_ceil(MIB),
-                            cfg.memory.bundle_budget_mib,
-                            retired.saturating_add(lingering).div_ceil(MIB)
-                        ),
-                    ));
-                }
-                return Err(peak_over_budget(cfg, left, &held));
-            }
-            (peak, evict)
+            let held = add_serving_peak(
+                bundle,
+                runs(bundle),
+                ab.bundles.get(bundle).map(Arc::as_ref),
+                serving,
+                &running_only,
+                &mut fixed_seen,
+                &mut evictable,
+            );
+            let overhead = scalar_peak
+                .saturating_add(running_bytes)
+                .saturating_add(retired)
+                .saturating_add(peak_cache_tables);
+            self.plan_fit_evictions(cfg, budget, &fixed_seen, &evictable, overhead, retired, &held)?
         };
         if evict.is_empty() {
             return Ok(());
@@ -2252,20 +2396,89 @@ impl BundleManager {
         Ok(())
     }
 
+    /// Evaluates the peak memory of `fixed_seen` plus `evictable`, choosing the prefix of
+    /// `evictable` to unload if needed so the peak fits within `budget`. Recomputes allocation
+    /// unions after each eviction so shared allocations (such as cached entity tries still held by
+    /// kept bundles or lingering parts) are never subtracted as freed.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "peak budget check with fixed allocations, evictable bundles, and diagnostic holds"
+    )]
+    fn plan_fit_evictions(
+        &self,
+        cfg: &Desired,
+        budget: usize,
+        fixed_seen: &HashMap<*const (), usize>,
+        evictable: &[(Arc<str>, &Bundle)],
+        overhead: usize,
+        retired: usize,
+        held: &[(Arc<str>, usize)],
+    ) -> Result<(usize, Vec<Arc<str>>), StepError> {
+        let total_with = |tail: &[(Arc<str>, &Bundle)]| -> (usize, usize) {
+            if tail.is_empty() {
+                let lingering = self.lingering_bytes_beyond(fixed_seen);
+                return (
+                    alloc_sum(fixed_seen)
+                        .saturating_add(overhead)
+                        .saturating_add(lingering),
+                    lingering,
+                );
+            }
+            let mut seen = fixed_seen.clone();
+            for (_, b) in tail {
+                b.allocations(&mut seen);
+            }
+            let lingering = self.lingering_bytes_beyond(&seen);
+            (
+                alloc_sum(&seen)
+                    .saturating_add(overhead)
+                    .saturating_add(lingering),
+                lingering,
+            )
+        };
+        let (peak, mut lingering) = total_with(evictable);
+        if peak <= budget {
+            return Ok((peak, Vec::new()));
+        }
+        let mut evict: Vec<Arc<str>> = Vec::new();
+        let mut left = peak;
+        for (idx, (k, _)) in evictable.iter().enumerate() {
+            if left <= budget {
+                break;
+            }
+            evict.push(Arc::clone(k));
+            let (next_left, next_lingering) = total_with(evictable.get(idx + 1..).unwrap_or_default());
+            left = next_left;
+            lingering = next_lingering;
+        }
+        if left > budget {
+            if left.saturating_sub(retired).saturating_sub(lingering) <= budget {
+                return Err(StepError::retry(
+                    "budget",
+                    format!(
+                        "bundles would peak at {} MiB, over bundle_budget_mib {}, until readers \
+                         release {} MiB of replaced verdict directories and parts; retrying",
+                        left.div_ceil(MIB),
+                        cfg.memory.bundle_budget_mib,
+                        retired.saturating_add(lingering).div_ceil(MIB)
+                    ),
+                ));
+            }
+            return Err(peak_over_budget(cfg, left, held));
+        }
+        Ok((peak, evict))
+    }
+
     /// Unloads `keys` (and a cold part loaded for one of them), each waited on until freed
     /// (bounded; one still held then counts as resident).
     async fn unload_bundles(&self, edge: &Edge, keys: &[Arc<str>]) {
         if keys.is_empty() {
             return;
         }
-        let weak: Vec<(Arc<str>, Weak<Bundle>, usize)> = {
+        let weak: Vec<(Arc<str>, Weak<Bundle>)> = {
             let ab = edge.active().bundles.clone();
             keys.iter()
-                .filter_map(|k| {
-                    ab.bundles
-                        .get(k)
-                        .map(|b| (Arc::clone(k), Arc::downgrade(b), b.memory_usage()))
-                })
+                .filter_map(|k| ab.bundles.get(k).map(|b| (Arc::clone(k), Arc::downgrade(b))))
                 .collect()
         };
         // An eviction while an attempt records is one of its publications, named as its journal
@@ -2275,7 +2488,7 @@ impl BundleManager {
             self.diverge(format!("{} ahead of a step", names.join(", ")));
             self.executed
                 .lock()
-                .unwrap_or_else(|p| p.into_inner())
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .ran
                 .push(names);
         }
@@ -2285,13 +2498,16 @@ impl BundleManager {
             }
         });
         {
-            let mut cold = self.cold_base.lock().unwrap_or_else(|p| p.into_inner());
+            let mut cold = self
+                .cold_base
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             for k in keys {
                 cold.remove(&**k);
             }
         }
-        for (k, w, bytes) in weak {
-            self.wait_freed(w, &format!("bundle {k}"), bytes).await;
+        for (k, w) in weak {
+            self.wait_freed(edge, w, &format!("bundle {k}")).await;
         }
     }
 
@@ -2901,12 +3117,11 @@ impl BundleManager {
         staged.extend(std::mem::take(
             &mut *self.staged.lock().unwrap_or_else(|p| p.into_inner()),
         ));
-        let mut replaced: Vec<(Weak<Bundle>, usize)> = Vec::new();
+        let mut replaced: Vec<Held> = Vec::new();
         let mut restaged: Vec<(Arc<str>, picket_api::logs::BundleVersion)> = Vec::new();
         for (k, b) in staged {
             if let Some(old) = ab.bundles.get(k.as_str()) {
-                let bytes = Bundle::memory_of([&**old, &*b]).saturating_sub(b.memory_usage());
-                replaced.push((Arc::downgrade(old), bytes));
+                replaced.push(Held::of(Arc::downgrade(old)));
             }
             let k: Arc<str> = k.into();
             restaged.push((Arc::clone(&k), b.versions()));
@@ -2927,7 +3142,6 @@ impl BundleManager {
                 dropped_layers.push((
                     b.layer().iter().map(OverridesPart::weak).collect(),
                     b.previous().map(Arc::downgrade),
-                    b.layer_bytes().saturating_add(b.previous_bytes()),
                 ));
                 *b = Arc::new(b.without_overrides().without_previous());
                 (Arc::clone(k), b.versions())
@@ -2990,16 +3204,31 @@ impl BundleManager {
             p.emit(edge);
         }
         {
-            let mut g = self.lingering.lock().unwrap_or_else(|p| p.into_inner());
-            for (ws, previous, bytes) in dropped_layers {
-                let held = move || {
-                    ws.iter().any(|w| w.strong_count() > 0)
-                        || previous.as_ref().is_some_and(|p| p.strong_count() > 0)
-                };
-                if held() {
+            let mut g = self
+                .lingering
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for (ws, previous) in dropped_layers {
+                let still_held = ws.iter().any(|w| w.strong_count() > 0)
+                    || previous.as_ref().is_some_and(|p| p.strong_count() > 0);
+                if still_held {
+                    let ws_collect = ws.clone();
+                    let prev_collect = previous.clone();
                     g.push(Lingering {
-                        held: Box::new(held),
-                        bytes,
+                        held: Box::new(move || {
+                            ws.iter().any(|w| w.strong_count() > 0)
+                                || previous.as_ref().is_some_and(|p| p.strong_count() > 0)
+                        }),
+                        collect: Arc::new(move |seen| {
+                            for w in &ws_collect {
+                                if let Some(data) = w.upgrade() {
+                                    OverridesPart::allocations_of(&data, seen);
+                                }
+                            }
+                            if let Some(p) = prev_collect.as_ref().and_then(Weak::upgrade) {
+                                p.allocations(seen);
+                            }
+                        }),
                     });
                 }
             }
@@ -3095,7 +3324,7 @@ impl BundleManager {
             },
             async {
                 if !replaced.is_empty() {
-                    self.wait_all_freed(&replaced, "the versions the staged group replaced")
+                    self.wait_all_freed(edge, replaced, "the versions the staged group replaced")
                         .await;
                 }
             }
@@ -3551,14 +3780,17 @@ impl BundleManager {
     /// Waits while replaced parts held past their deadline are all that keep a revert step from
     /// fitting (#153 §3.7's pin wait): one more `wait_freed` deadline at most. True when they
     /// were freed.
-    async fn wait_lingering(&self) -> bool {
+    async fn wait_lingering(&self, edge: &Edge) -> bool {
         #[cfg(feature = "testkit")]
         {
-            *self.pin_wait_since.lock().unwrap_or_else(|p| p.into_inner()) = Some(std::time::Instant::now());
+            *self
+                .pin_wait_since
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(std::time::Instant::now());
         }
         let start = tokio::time::Instant::now();
         let freed = loop {
-            if self.lingering_bytes() == 0 {
+            if self.lingering_bytes(edge) == 0 {
                 break true;
             }
             if start.elapsed() >= self.tuning.wait_freed {
@@ -3568,7 +3800,10 @@ impl BundleManager {
         };
         #[cfg(feature = "testkit")]
         {
-            *self.pin_wait_since.lock().unwrap_or_else(|p| p.into_inner()) = None;
+            *self
+                .pin_wait_since
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         }
         freed
     }
@@ -3626,7 +3861,7 @@ impl BundleManager {
             let lingering = if waited {
                 0
             } else {
-                u64::try_from(self.lingering_bytes()).unwrap_or(u64::MAX)
+                u64::try_from(self.lingering_bytes(edge)).unwrap_or(u64::MAX)
             };
             let cut = journal::cut(
                 &self.lock_journal().entries,
@@ -3646,7 +3881,7 @@ impl BundleManager {
                         cfg.memory.bundle_budget_mib,
                         lingering.div_ceil(1 << 20)
                     );
-                    self.wait_lingering().await;
+                    self.wait_lingering(edge).await;
                     waited = true;
                     continue;
                 }
@@ -3682,10 +3917,10 @@ impl BundleManager {
                 && !waited
                 && let Err(e) = &tried
                 && e.stage == "budget"
-                && self.lingering_bytes() > 0
+                && self.lingering_bytes(edge) > 0
             {
                 waited = true;
-                if self.wait_lingering().await {
+                if self.wait_lingering(edge).await {
                     tried = self.undo(edge, &cfg, &run, cold_ok, clear).await;
                 }
             }
@@ -3754,7 +3989,7 @@ impl BundleManager {
         let built = self.rebuild_run(edge, cfg, run, cold_ok).await;
         let pend = std::mem::take(&mut *self.pending.lock().unwrap_or_else(|p| p.into_inner()));
         let removed = built?;
-        let mut replaced: Vec<(Weak<Bundle>, usize)> = Vec::new();
+        let mut replaced: Vec<Held> = Vec::new();
         // Clear `attempt_id` only on the final journal undo restoring steady `O`; keep it set on
         // intermediate revert steps so queries served during revert stay tagged (#153 §4).
         // The runtime the first publication replaced comes back with its bundles (the
@@ -3766,22 +4001,25 @@ impl BundleManager {
         };
         let dns = run.iter().find_map(|e| e.dns.clone());
         // The record has the publication before anything can observe it.
-        self.executed.lock().unwrap_or_else(|p| p.into_inner()).ran.push(
-            run.iter()
-                .rev()
-                .flat_map(|e| e.names.iter().map(|n| format!("revert {n}")))
-                .collect(),
-        );
+        self.executed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .ran
+            .push(
+                run.iter()
+                    .rev()
+                    .flat_map(|e| e.names.iter().map(|n| format!("revert {n}")))
+                    .collect(),
+            );
         self.swap_inner(edge, mode, dns, |ab| {
             for (k, b) in &pend {
                 if let Some(old) = ab.bundles.insert(k.as_str().into(), Arc::clone(b)) {
-                    let bytes = Bundle::memory_of([&*old, &**b]).saturating_sub(b.memory_usage());
-                    replaced.push((Arc::downgrade(&old), bytes));
+                    replaced.push(Held::of(Arc::downgrade(&old)));
                 }
             }
             for k in &removed {
                 if let Some(old) = ab.bundles.remove(k) {
-                    replaced.push((Arc::downgrade(&old), old.memory_usage()));
+                    replaced.push(Held::of(Arc::downgrade(&old)));
                 }
             }
         });
@@ -3796,7 +4034,7 @@ impl BundleManager {
         self.persist(edge);
         drop(pend);
         if !replaced.is_empty() {
-            self.wait_all_freed(&replaced, "the versions the revert replaced")
+            self.wait_all_freed(edge, replaced, "the versions the revert replaced")
                 .await;
         }
         Ok(())
@@ -4082,9 +4320,7 @@ impl BundleManager {
                 )
             })
             .collect();
-        let running = self.running_directory_bytes();
-        let retired = self.retired_directory_bytes(running);
-        let lingering = self.lingering_bytes();
+        let (outside, waitable) = self.plan_outside(&ab, cfg, active.config.as_deref());
         let target = ActivationTarget {
             config: Arc::clone(cfg),
             ..t.clone()
@@ -4097,13 +4333,40 @@ impl BundleManager {
             sets: &sets,
             set_heads: &set_heads,
             cold_ok,
-            outside: to(running.saturating_add(retired).saturating_add(lingering)),
-            waitable: to(retired.saturating_add(lingering)),
+            outside: to(outside),
+            waitable: to(waitable),
             leftover: self.leftover.load(Relaxed),
             step_by_step: self.step_by_step(),
             split_staged: self.split_staged(),
         });
         Ok((plan, heads))
+    }
+
+    /// Computes `(outside, waitable)` for [`plan::object::plan_object`] relative to the bundles
+    /// retained by `cfg` or `old`: running/retired verdict directories, live lingering allocations
+    /// not owned by retained bundles (keeping reader-pinned tries shared only with evictable
+    /// bundles in the post-eviction estimate), and deduplicated entity cache tables/prefixes.
+    fn plan_outside(&self, ab: &ActiveBundles, cfg: &Desired, old: Option<&Desired>) -> (usize, usize) {
+        let names = |k: &str| cfg.bundles.contains_key(k) || old.is_some_and(|o| o.bundles.contains_key(k));
+        let mut retained_seen = HashMap::new();
+        for (k, b) in &ab.bundles {
+            if names(k) {
+                b.allocations(&mut retained_seen);
+            }
+        }
+        let retained_bundles = alloc_sum(&retained_seen);
+        let cache_tables = self.entities.allocations(&mut retained_seen);
+        let entities_extra = alloc_sum(&retained_seen)
+            .saturating_add(cache_tables)
+            .saturating_sub(retained_bundles);
+        let lingering = self.lingering_bytes_beyond(&retained_seen);
+        let running = self.running_directory_bytes();
+        let retired = self.retired_directory_bytes(running);
+        let outside = running
+            .saturating_add(retired)
+            .saturating_add(lingering)
+            .saturating_add(entities_extra);
+        (outside, retired.saturating_add(lingering))
     }
 
     /// Admits an attempt by its object's plan `p` (#153 §5.3): `None` when the plan runs (normal
@@ -4159,14 +4422,23 @@ impl BundleManager {
         let to = |n: usize| u64::try_from(n).unwrap_or(u64::MAX);
         let (keys, bytes) = {
             let ab = edge.active().bundles.clone();
-            p.modes
-                .iter()
-                .filter(|(_, m)| matches!(m, Mode::Evicted))
-                .filter_map(|(k, _)| ab.bundles.get_key_value(k.as_str()))
-                .fold((Vec::new(), 0u64), |(mut ks, n), (k, b)| {
-                    ks.push(Arc::clone(k));
-                    (ks, n.saturating_add(to(b.memory_usage())))
-                })
+            let mut keys: Vec<Arc<str>> = Vec::new();
+            let mut retained_seen = HashMap::new();
+            let mut all_seen = HashMap::new();
+            for (k, b) in &ab.bundles {
+                b.allocations(&mut all_seen);
+                if p.modes.get(&**k).is_some_and(|m| matches!(m, Mode::Evicted)) {
+                    keys.push(Arc::clone(k));
+                } else {
+                    b.allocations(&mut retained_seen);
+                }
+            }
+            let _ = self.entities.allocations(&mut retained_seen);
+            let _ = self.entities.allocations(&mut all_seen);
+            let with_retained =
+                alloc_sum(&retained_seen).saturating_add(self.lingering_bytes_beyond(&retained_seen));
+            let with_all = alloc_sum(&all_seen).saturating_add(self.lingering_bytes_beyond(&all_seen));
+            (keys, to(with_all.saturating_sub(with_retained)))
         };
         let needed = p.batches.iter().any(|b| b.peak.saturating_add(bytes) > p.budget);
         if keys.is_empty() || !needed {
@@ -4408,17 +4680,14 @@ impl BundleManager {
             }
             let replaced: Vec<Held> = later.into_iter().flat_map(|p| p.held).collect();
             if !replaced.is_empty() {
-                self.wait_all_freed(&replaced, &format!("the versions batch {} replaced", bi + 1))
+                let held = self
+                    .wait_all_freed(edge, replaced, &format!("the versions batch {} replaced", bi + 1))
                     .await;
-                let held = replaced
-                    .iter()
-                    .filter(|(w, _)| w.strong_count() > 0)
-                    .fold(0usize, |n, (_, b)| n.saturating_add(*b));
                 if held > 0 {
                     // From the step after this batch, and from what is resident now: every part
                     // still held past its deadline, this batch's and earlier ones', counted.
                     let start = u64::try_from(self.resident(edge)).unwrap_or(u64::MAX);
-                    let lingering = u64::try_from(self.lingering_bytes()).unwrap_or(u64::MAX);
+                    let lingering = u64::try_from(self.lingering_bytes(edge)).unwrap_or(u64::MAX);
                     // Its cut starts at a step that was short, which then goes first.
                     short = None;
                     match plan::batch::replan(plan, end, start, lingering) {
@@ -4613,12 +4882,7 @@ impl BundleManager {
                         .active()
                         .bundles
                         .get(bundle)
-                        .map(|o| {
-                            (
-                                Arc::downgrade(o) as Weak<dyn std::any::Any + Send + Sync>,
-                                o.memory_usage(),
-                            )
-                        })
+                        .map(|o| Held::of(Arc::downgrade(o)))
                         .into_iter()
                         .collect();
                     match self
@@ -5292,16 +5556,14 @@ impl BundleManager {
                     let old = held.as_ref().map(Arc::downgrade);
                     drop(held);
                     let cur_dir = b.hot_dir().entries().to_vec();
-                    let next = b.with_hot(&cur_dir, vec![s]).map_err(retry(&part))?;
-                    let freed = freed_by(&b, &next);
-                    b = next;
+                    b = b.with_hot(&cur_dir, vec![s]).map_err(retry(&part))?;
                     self.fit_step(edge, cfg, bundle, &b, beside)
                         .await
                         .map_err(|e| (e, Some(part.clone())))?;
                     self.out(bundle, &b, publish);
                     activated(&part, None);
                     if let Some(x) = old {
-                        Self::after_swap(&mut waits, waiting, x, freed);
+                        Self::after_swap(&mut waits, waiting, x);
                     }
                 }
                 // A hot split or merge group: its new shards swap at once under the group's
@@ -5321,37 +5583,28 @@ impl BundleManager {
                         new.push(l.hot(r, None, &rich).await.map_err(|e| (e, Some(one)))?);
                     }
                     let next = b.with_hot(dir, new).map_err(retry(&part))?;
-                    let freed = freed_by(&b, &next);
-                    b = next;
                     // Its layer in the peak, not the steady state (#153 §3.2).
                     if beside {
-                        self.fit_staged(edge, cfg, bundle, &b).await
+                        self.fit_staged(edge, cfg, bundle, &next).await
                     } else {
-                        let transient = b.layer_bytes().saturating_add(b.previous_bytes());
                         self.fit_bytes(
                             edge,
                             cfg,
                             bundle,
-                            b.memory_usage().saturating_sub(transient),
-                            b.overlay_bytes(),
-                            Some(freed),
-                            transient,
+                            FitCandidate::Built(&next),
+                            next.overlay_bytes(),
+                            ServingPeak::Beside(&b),
                         )
                         .await
                     }
                     .map_err(|e| (e, Some(part.clone())))?;
+                    b = next;
                     self.out(bundle, &b, publish);
                     for n in add {
                         activated(&format!("shards/{n}"), None);
                     }
-                    match waiting {
-                        Publish::Batch => {
-                            let mut bytes = freed;
-                            for x in old {
-                                waits.push((x, std::mem::take(&mut bytes)));
-                            }
-                        }
-                        Publish::Staged => {}
+                    if waiting == Publish::Batch {
+                        waits.extend(old.into_iter().map(Held::of));
                     }
                 }
                 plan::StepKind::Ip(sid) => {
@@ -5368,27 +5621,23 @@ impl BundleManager {
                         .map_err(|e| (e, Some(part.clone())))?;
                     let old = held.as_ref().map(Arc::downgrade);
                     drop(held);
-                    let next = b.with_ip_shard(s);
-                    let freed = freed_by(&b, &next);
-                    b = next;
+                    b = b.with_ip_shard(s);
                     self.fit_step(edge, cfg, bundle, &b, beside)
                         .await
                         .map_err(|e| (e, Some(part.clone())))?;
                     self.out(bundle, &b, publish);
                     activated(&part, None);
                     if let Some(x) = old {
-                        Self::after_swap(&mut waits, waiting, x, freed);
+                        Self::after_swap(&mut waits, waiting, x);
                     }
                 }
                 plan::StepKind::IpRemove(sid) => {
                     let old = b.ip_shards().find(|s| s.id == *sid).map(Arc::downgrade);
-                    let next = b.without_ip_shard(*sid);
-                    let freed = freed_by(&b, &next);
-                    b = next;
+                    b = b.without_ip_shard(*sid);
                     self.out(bundle, &b, publish);
                     activated(&part, None);
                     if let Some(x) = old {
-                        Self::after_swap(&mut waits, waiting, x, freed);
+                        Self::after_swap(&mut waits, waiting, x);
                     }
                 }
                 // The patterns segment (with this head's rich rules).
@@ -5403,17 +5652,16 @@ impl BundleManager {
                         .await
                         .map_err(|e| (e, Some(part.clone())))?;
                     let old = Arc::downgrade(&b.patterns().patterns);
+                    let old_rich = Arc::downgrade(&b.patterns().rich);
                     let moved = Arc::ptr_eq(&b.patterns().patterns, &p.patterns);
-                    let next = b.with_patterns(p);
-                    let freed = freed_by(&b, &next);
-                    b = next;
+                    b = b.with_patterns(p);
                     self.fit_step(edge, cfg, bundle, &b, beside)
                         .await
                         .map_err(|e| (e, Some(part.clone())))?;
                     self.out(bundle, &b, publish);
                     activated(&part, None);
-                    if !moved {
-                        Self::after_swap(&mut waits, waiting, old, freed);
+                    if !moved && waiting == Publish::Batch {
+                        waits.push(Held::of_patterns(old, old_rich));
                     }
                 }
                 // Cold deletes, now that every hot swap is done: the cold part without its
@@ -5422,16 +5670,13 @@ impl BundleManager {
                     // What this step lets go of, taken only once it does: nothing settles while
                     // cold parts can't load, and the step then waits for nothing.
                     let mut old = None;
-                    let mut freed = 0usize;
                     if head.head.has_cold() {
                         if let Cold::Loaded(cp) = b.cold().clone()
                             && let Some(previous) = cp.previous()
                             && cold_ok
                         {
                             old = Some(Arc::downgrade(previous));
-                            let next = b.with_cold(Cold::Loaded(Arc::new(cp.settled())));
-                            freed = freed_by(&b, &next);
-                            b = next;
+                            b = b.with_cold(Cold::Loaded(Arc::new(cp.settled())));
                             self.out(bundle, &b, publish);
                             for n in &cold_changed {
                                 activated(&format!("cold_shards/{n}"), None);
@@ -5441,17 +5686,15 @@ impl BundleManager {
                         if let Cold::Loaded(cp) = b.cold() {
                             old = Some(Arc::downgrade(cp));
                         }
-                        let next = b.drop_previous_cold();
-                        freed = freed_by(&b, &next);
-                        b = next;
+                        b = b.drop_previous_cold();
                         self.out(bundle, &b, publish);
                     }
                     self.cold_base
                         .lock()
-                        .unwrap_or_else(|p| p.into_inner())
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .remove(bundle);
                     if let Some(x) = old {
-                        Self::after_swap(&mut waits, waiting, x, freed);
+                        Self::after_swap(&mut waits, waiting, x);
                     }
                 }
             }
@@ -5867,8 +6110,8 @@ impl BundleManager {
     }
 
     /// The room verdict directories have during activation: the budget less every resident
-    /// bundle, running directory, earlier preparation and lingering part; `replaced`, the running
-    /// directory the new one replaces (resident until the swap, #70).
+    /// bundle, running directory, earlier preparation, lingering part, and entity cache metadata;
+    /// `replaced`, the running directory the new one replaces (resident until the swap, #70).
     fn directory_room(
         &self,
         edge: &Edge,
@@ -5877,17 +6120,16 @@ impl BundleManager {
         replaced: usize,
     ) -> verdicts::DirectoryRoom {
         let bundle_budget = (cfg.memory.bundle_budget_mib as usize).saturating_mul(MIB);
-        let bundle_bytes = {
-            let ab = edge.active().bundles.clone();
-            Bundle::memory_of(ab.bundles.values().map(|b| &**b))
-        };
+        let mut active_seen = self.active_allocations(edge);
+        let cache_tables = self.entities.allocations(&mut active_seen);
+        let bundle_bytes = alloc_sum(&active_seen).saturating_add(cache_tables);
         let running = self.sets.load();
         let running_bytes = running
             .values()
             .fold(0usize, |n, s| n.saturating_add(s.set.index_bytes()));
         let resident = bundle_bytes
             .saturating_add(running_bytes)
-            .saturating_add(self.lingering_bytes());
+            .saturating_add(self.lingering_bytes_beyond(&active_seen));
         let resident = prepared.iter().fold(resident, |n, p| {
             n.saturating_add(
                 p.active
@@ -5914,19 +6156,23 @@ impl BundleManager {
             .values()
             .fold(0usize, |n, s| n.saturating_add(s.set.index_bytes()));
         let active = edge.active();
-        let mut resident = 0usize;
+        let mut steady_seen = HashMap::new();
+        let mut full_seen = HashMap::new();
         let mut overlays = 0usize;
-        // Activation layers go at the config swap (#153 §3.2): out of the steady state, still in
-        // the room retired directories need meanwhile.
-        let mut layers = 0usize;
         for (name, bundle) in &active.bundles.bundles {
             if cfg.bundles.contains_key(&**name) {
-                let layer = bundle.layer_bytes();
-                resident = resident.saturating_add(bundle.memory_usage().saturating_sub(layer));
-                layers = layers.saturating_add(layer);
+                bundle.allocations(&mut full_seen);
+                bundle.without_overrides().allocations(&mut steady_seen);
                 overlays = overlays.saturating_add(bundle.overlay_bytes());
             }
         }
+        let cache_tables = self.entities.allocations(&mut steady_seen);
+        let _ = self.entities.allocations(&mut full_seen);
+        let steady_bundles = alloc_sum(&steady_seen);
+        let mut resident = steady_bundles.saturating_add(cache_tables);
+        // Activation layers go at the config swap (#153 §3.2): out of the steady state, still in
+        // the room retired directories need meanwhile.
+        let layers = alloc_sum(&full_seen).saturating_sub(steady_bundles);
         for provider in cfg.verdict_sets.keys() {
             let set = candidate
                 .filter(|(name, _)| *name == provider)
@@ -7306,5 +7552,223 @@ mod tests {
         let got: Vec<&str> = r.configs.iter().map(|c| c.hash.as_str()).collect();
         let want = ["new", "a", "b", "c"];
         assert_eq!(got, want[..record::KEEP_CONFIGS.min(4)], "by recency");
+    }
+
+    fn test_bundle_with_entity(
+        name: &str,
+        domain: &str,
+        entity: Option<&str>,
+        cache: &EntityCache,
+    ) -> Bundle {
+        use picket_bundle::alloc::Allowance;
+        use picket_bundle::compile::{BuildOptions, CompileOptions, build, compile_rules};
+        use picket_bundle::head::{DOMAINS_BF8, DOMAINS_FST, Manifest, PATTERNS, RICH};
+        use picket_bundle::matcher::{Cold, LoadedParts};
+        use picket_bundle::reader::{HotBaseBlobs, HotShard, PatternsPart, load_rich_within_cached};
+        use picket_rules::formats::{DomainsAs, Format, ParseConfig, parse_lines};
+        use picket_rules::matcher::BundlePurpose;
+        use picket_rules::psl::PublicSuffixList;
+
+        let psl_text: String = (0..120).map(|i| format!("tld{i:03}\n")).collect();
+        let psl = PublicSuffixList::parse(&psl_text);
+        let line = match entity {
+            Some(ent) => format!("||{domain}^$denyallow={ent}.*"),
+            None => format!("||{domain}^"),
+        };
+        let cfg = ParseConfig::new(
+            Format::Adblock,
+            DomainsAs::Subdomains,
+            picket_api::time::Timestamp::now(),
+        );
+        let mut rules = Vec::new();
+        parse_lines(line.as_bytes(), &cfg, |e| rules.push(e.rule)).expect("parse rules");
+        let compiled = compile_rules(&rules, &CompileOptions::new(BundlePurpose::Block, Some(&psl)));
+        let built = build(&compiled, &BuildOptions::new(name, BundlePurpose::Block)).expect("build");
+        let head_id: Arc<str> = built.head_blob.id.as_str().into();
+        let allowance = Allowance::unlimited();
+        let rich = match built.head.segment(RICH) {
+            Some(id) => load_rich_within_cached(id, &built.blobs[id], &allowance, Some(cache)).expect("rich"),
+            None => Arc::new(RichSegment::empty()),
+        };
+        let mut hot = Vec::new();
+        for s in &built.head.shards {
+            let manifest = built.blobs[&s.base].as_slice();
+            let m = Manifest::from_bytes(manifest).expect("manifest");
+            let bf8 = built.blobs[&m.files[DOMAINS_BF8].blake3].as_slice();
+            let fst = built.blobs[&m.files[DOMAINS_FST].blake3].clone();
+            let shard = HotShard::load_within(
+                name,
+                Arc::clone(&head_id),
+                built.head.hash_seed,
+                s.base_seq,
+                HotBaseBlobs {
+                    base_id: &s.base,
+                    manifest,
+                    fst,
+                    bf8,
+                },
+                Arc::clone(&rich),
+                &allowance,
+            )
+            .expect("hot shard");
+            hot.push(Arc::new(shard));
+        }
+        let pat_id = built.head.segment(PATTERNS).expect("patterns segment");
+        let pat_bytes = built.blobs[pat_id].as_slice();
+        let patterns = PatternsPart::load_within(
+            Arc::clone(&head_id),
+            pat_id,
+            pat_bytes,
+            picket_bundle::patterns::DEFAULT_BUDGET,
+            Arc::clone(&rich),
+            &allowance,
+        )
+        .expect("patterns");
+        Bundle::assemble(
+            &built.head,
+            head_id,
+            LoadedParts {
+                hot,
+                cold: Cold::None,
+                ip: Vec::new(),
+                patterns,
+            },
+        )
+        .expect("bundle")
+    }
+
+    #[test]
+    fn lingering_reaccounts_shared_entity_trie_after_active_owner_changes() {
+        let mgr = BundleManager::new(crate::metrics::Metrics::new(), BundleTuning::default());
+        let cache = EntityCache::new();
+        let b0 = Arc::new(test_bundle_with_entity("svc", "a.example", Some("corp"), &cache));
+        let b1 = test_bundle_with_entity("svc", "b.example", Some("corp"), &cache);
+        let b2 = test_bundle_with_entity("svc", "c.example", None, &cache);
+
+        // Sanity: `b0` and `b1` actually share the cached entity trie.
+        assert!(
+            Bundle::memory_of([&*b0, &b1]) < b0.memory_usage() + b1.memory_usage(),
+            "b0 and b1 must share the cached entity trie"
+        );
+        let shared_trie_bytes = b0.memory_usage() + b1.memory_usage() - Bundle::memory_of([&*b0, &b1]);
+        assert!(shared_trie_bytes > 0);
+
+        // Record `b0` as lingering (held by a stuck query).
+        let h = Held::of(Arc::downgrade(&b0));
+        let weak = h.weak;
+        mgr.lingering
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(Lingering {
+                held: Box::new(move || weak.strong_count() > 0),
+                collect: h.collect,
+            });
+
+        // While active bundle `b1` still holds the shared entity trie, lingering bytes exclude it.
+        let mut base_b1 = HashMap::new();
+        b1.allocations(&mut base_b1);
+        let lingering_with_b1 = mgr.lingering_bytes_beyond(&base_b1);
+        assert_eq!(
+            lingering_with_b1,
+            Bundle::memory_of([&b1, &*b0]).saturating_sub(b1.memory_usage())
+        );
+
+        // Once `b1` is replaced by `b2` (which drops the entity trie) while `b0` is still held,
+        // lingering bytes immediately include the now-unshared entity trie.
+        let mut base_b2 = HashMap::new();
+        b2.allocations(&mut base_b2);
+        let lingering_with_b2 = mgr.lingering_bytes_beyond(&base_b2);
+        assert_eq!(
+            lingering_with_b2,
+            Bundle::memory_of([&b2, &*b0]).saturating_sub(b2.memory_usage())
+        );
+        assert!(
+            lingering_with_b2 >= lingering_with_b1 + shared_trie_bytes,
+            "lingering must re-account shared trie: with_b1={lingering_with_b1}, with_b2={lingering_with_b2}, trie={shared_trie_bytes}"
+        );
+
+        // Once the stuck query drops `b0`, lingering drops back to 0.
+        drop(b0);
+        assert_eq!(mgr.lingering_bytes_beyond(&base_b2), 0);
+    }
+
+    #[test]
+    fn plan_fit_evictions_deduplicates_shared_entity_tries() {
+        let mgr = BundleManager::new(crate::metrics::Metrics::new(), BundleTuning::default());
+        let cache = EntityCache::new();
+        let kept = test_bundle_with_entity("kept", "kept.example", Some("shared"), &cache);
+        let dropped = test_bundle_with_entity("drop", "drop.example", Some("shared"), &cache);
+
+        let union_mem = Bundle::memory_of([&kept, &dropped]);
+        let sum_mem = kept.memory_usage() + dropped.memory_usage();
+        assert!(union_mem < sum_mem, "kept and dropped must share the entity trie");
+
+        let mut fixed_seen = HashMap::new();
+        kept.allocations(&mut fixed_seen);
+        let evictable = vec![(Arc::<str>::from("drop"), &dropped)];
+        let cfg = Desired::default();
+
+        // At `budget == union_mem`, deduplicated peak fits without evicting `dropped`.
+        let (peak, evict) = mgr
+            .plan_fit_evictions(&cfg, union_mem, &fixed_seen, &evictable, 0, 0, &[])
+            .expect("union fits");
+        assert_eq!(peak, union_mem);
+        assert!(evict.is_empty());
+
+        // Below `kept.memory_usage()`, evicting `dropped` must NOT subtract the shared trie held
+        // by `kept`, so the budget check still refuses rather than falsely believing `kept` fits.
+        let too_tight = kept.memory_usage().saturating_sub(1);
+        assert!(
+            mgr.plan_fit_evictions(&cfg, too_tight, &fixed_seen, &evictable, 0, 0, &[])
+                .is_err(),
+            "evicting dropped cannot free the shared trie still owned by kept"
+        );
+    }
+
+    #[test]
+    fn plan_outside_keeps_lingering_trie_bytes_shared_only_with_evictable_bundle() {
+        let mgr = BundleManager::new(crate::metrics::Metrics::new(), BundleTuning::default());
+        let cache = EntityCache::new();
+        let lingered = Arc::new(test_bundle_with_entity("old", "old.example", Some("pin"), &cache));
+        let evictable = Arc::new(test_bundle_with_entity(
+            "evict",
+            "ev.example",
+            Some("pin"),
+            &cache,
+        ));
+        let retained = Arc::new(test_bundle_with_entity("keep", "keep.example", None, &cache));
+
+        let shared_trie =
+            lingered.memory_usage() + evictable.memory_usage() - Bundle::memory_of([&*lingered, &*evictable]);
+        assert!(shared_trie > 0);
+
+        let h = Held::of(Arc::downgrade(&lingered));
+        let weak = h.weak;
+        mgr.lingering
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(Lingering {
+                held: Box::new(move || weak.strong_count() > 0),
+                collect: h.collect,
+            });
+
+        let mut ab = ActiveBundles::default();
+        ab.bundles.insert("evict".into(), Arc::clone(&evictable));
+        ab.bundles.insert("keep".into(), Arc::clone(&retained));
+
+        let mut cfg = Desired::default();
+        cfg.bundles.insert("keep".into(), "head-keep".into());
+
+        // Because `evict` is not retained by `cfg` or `old`, `plan_outside` must include the
+        // reader-pinned trie shared with `evict` in both `outside` and `waitable`.
+        let (outside_held, waitable_held) = mgr.plan_outside(&ab, &cfg, None);
+        let expected_lingering = Bundle::memory_of([&*retained, &*lingered]) - retained.memory_usage();
+        assert_eq!(waitable_held, expected_lingering);
+        assert!(outside_held >= waitable_held);
+
+        // Once the reader drops `lingered`, waitable drops to 0.
+        drop(lingered);
+        let (_outside_freed, waitable_freed) = mgr.plan_outside(&ab, &cfg, None);
+        assert_eq!(waitable_freed, 0);
     }
 }

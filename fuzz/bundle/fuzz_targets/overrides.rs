@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use libfuzzer_sys::fuzz_target;
 use picket_bundle::alloc::Allowance;
-use picket_bundle::overrides::{OverridesPart, OverridesRef, is_allow_rule};
+use picket_bundle::overrides::{OverridesPart, OverridesRef};
 use picket_bundle::value::Value;
 use picket_rules::Flags;
 
@@ -65,16 +65,10 @@ fuzz_target!(|data: &[u8]| {
         let Some(r) = rich.rule(i as u32) else {
             continue;
         };
-        assert!(is_allow_rule(r), "{r:?}");
-        assert!(!r.flags.intersects(Flags::ALL_BLOCK), "{r:?}");
-        assert!(r.dnsrewrite.is_none() && r.hosts_ip.is_none(), "{r:?}");
-        let named = r
-            .denyallow_entities
-            .iter()
-            .chain(r.unless.iter().flat_map(|u| u.denyallow_entities.iter()));
-        for e in named {
-            assert!(e.is_expanded(), "{r:?}");
-        }
+        assert!(r.is_allow_rule(), "{r:?}");
+        assert!(!r.flags().intersects(Flags::ALL_BLOCK), "{r:?}");
+        assert!(!r.has_dnsrewrite() && !r.has_hosts_ip(), "{r:?}");
+        assert!(!r.has_unexpanded_entity(), "{r:?}");
     }
     let patterns = p.patterns();
     for i in 0..patterns.len() {

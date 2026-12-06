@@ -46,8 +46,7 @@ use picket_rules::flags::Level;
 use picket_rules::matcher::{BundlePurpose, Outcome};
 use picket_rules::modifiers::{NameSemantics, QueryCtx};
 use picket_rules::order::{MatchOrder, sequence};
-use picket_rules::rewrite::{RewriteAnswer, RewriteCandidate, apply_rewrite_exceptions_by, merge_rewrites};
-use picket_rules::rule::RichRule;
+use picket_rules::rewrite::{DnsRewrite, RewriteAnswer, merge_rewrites};
 use picket_wire::QName;
 use smallvec::SmallVec;
 
@@ -57,7 +56,7 @@ use crate::ips::IpShardId;
 use crate::overrides::OverridesPart;
 use crate::page::PageReader;
 use crate::reader::{ColdProbe, ColdShard, HotShard, IpShard, LoadError, PatternsPart};
-use crate::rich::RichSegment;
+use crate::rich::{RichRuleRef, RichSegment};
 use crate::shard_dir::{ShardDir, ShardEntry};
 use crate::value::Value;
 
@@ -313,7 +312,7 @@ impl ColdPart {
 
     /// Adds each filter, directory and overlay this part and its previous hold to `seen`, by
     /// address.
-    pub(crate) fn allocations(&self, seen: &mut HashMap<*const (), usize>) {
+    pub fn allocations(&self, seen: &mut HashMap<*const (), usize>) {
         for (id, bytes) in std::iter::successors(Some(self), |part| part.previous.as_deref())
             .flat_map(|part| &part.shards)
             .flat_map(|shard| shard.resident_allocations())
@@ -583,7 +582,7 @@ impl Source<'_> {
 
 #[derive(Clone, Copy)]
 struct RichCand<'a> {
-    rule: &'a RichRule,
+    rule: RichRuleRef<'a>,
     applying: Flags,
     src: Source<'a>,
     rank: u32,
@@ -649,21 +648,6 @@ fn important(f: Flags) -> bool {
     f.intersects(Flags(
         Flags::IMP_B_EXACT.0 | Flags::IMP_B_SUBS.0 | Flags::IMP_A_EXACT.0 | Flags::IMP_A_SUBS.0,
     ))
-}
-
-/// urlfilter's specifier count for a rich rule (attribution rank only, rules.md §4).
-fn specifiers(r: &RichRule) -> u32 {
-    let n = [
-        important(r.flags),
-        r.dnstype.is_some(),
-        r.ctag.is_some(),
-        r.client.is_some(),
-        !r.denyallow.is_empty() || !r.denyallow_entities.is_empty(),
-    ]
-    .iter()
-    .filter(|b| **b)
-    .count();
-    u32::try_from(n).unwrap_or(0)
 }
 
 fn rank(spec: u32, depth: usize) -> u32 {
@@ -784,19 +768,14 @@ impl Bundle {
         &self.layer
     }
 
-    /// The bytes the layer holds, each shared file once: what the config swap gives back, so a
-    /// steady state leaves it out (#153 §5.2).
+    /// The bytes only the layer holds: what the config swap gives back, so a steady state leaves
+    /// it out (#153 §5.2).
     pub fn layer_bytes(&self) -> usize {
-        let mut seen: Vec<*const ()> = Vec::new();
-        self.layer.iter().fold(0usize, |n, o| {
-            let (id, bytes) = o.allocation();
-            if seen.contains(&id) {
-                n
-            } else {
-                seen.push(id);
-                n.saturating_add(bytes)
-            }
-        })
+        if self.layer.is_empty() {
+            return 0;
+        }
+        self.memory_usage()
+            .saturating_sub(self.without_overrides().memory_usage())
     }
 
     /// The bundle with `parts` added to its layer (#153 §3.2, phase 1): `L = L_existing ∪ parts`,
@@ -913,6 +892,16 @@ impl Bundle {
                 .memory_usage()
                 .saturating_sub(self.without_previous().memory_usage()),
         }
+    }
+
+    /// The bytes held only by the activation layer and/or union's retained version together:
+    /// what the config swap gives back when both drop at once (#153 §3.2, §3.5, §5.2).
+    pub fn transient_bytes(&self) -> usize {
+        if self.layer.is_empty() && self.previous.is_none() {
+            return 0;
+        }
+        self.memory_usage()
+            .saturating_sub(self.without_overrides().without_previous().memory_usage())
     }
 
     /// The bundle id.
@@ -1185,8 +1174,7 @@ impl Bundle {
             self.patterns.patterns.memory_usage(),
         );
         for o in self.layer.iter() {
-            let (id, bytes) = o.allocation();
-            seen.insert(id, bytes);
+            o.allocations(seen);
         }
         if let Some(p) = &self.previous {
             p.allocations(seen);
@@ -1199,7 +1187,7 @@ impl Bundle {
             .chain(std::iter::once(&self.patterns.rich))
             .chain(self.head_rich.iter())
         {
-            seen.insert(Arc::as_ptr(r).cast(), r.memory_usage());
+            r.allocations(seen);
         }
     }
 
@@ -1436,7 +1424,7 @@ impl Bundle {
         let text = std::str::from_utf8(text).unwrap_or("");
         for &ri in rich.set(set) {
             let Some(rule) = rich.rule(ri) else { continue };
-            let applying = rule.flags.applying(at_name);
+            let applying = rule.flags().applying(at_name);
             if applying.is_empty() || !rule.conditions_match(labels, text, ctx, sem) {
                 continue;
             }
@@ -1445,7 +1433,7 @@ impl Bundle {
                 rule,
                 applying,
                 src,
-                rank: rank(specifiers(rule), depth),
+                rank: rank(rule.specifiers(), depth),
             });
         }
     }
@@ -1597,7 +1585,7 @@ impl Bundle {
         // 1. Rewrites in urlfilter's matched-rule order, after `@@…$dnsrewrite` cancellations.
         let mut rws: SmallVec<[&RichCand<'_>; 4]> = SmallVec::new();
         for c in &g.rich {
-            if c.rule.dnsrewrite.is_some() && !rws.iter().any(|x| x.rule == c.rule) {
+            if c.rule.has_dnsrewrite() && !rws.iter().any(|x| x.rule == c.rule) {
                 rws.push(c);
             }
         }
@@ -1606,7 +1594,7 @@ impl Bundle {
             let orders: Vec<MatchOrder> = rws
                 .iter()
                 .map(|c| {
-                    c.rule.order.unwrap_or(MatchOrder {
+                    c.rule.order().unwrap_or(MatchOrder {
                         gram: None,
                         seq: u32::MAX,
                     })
@@ -1616,28 +1604,21 @@ impl Bundle {
                 .into_iter()
                 .filter_map(|k| rws.get(k).copied())
                 .collect();
-            let cands: Vec<RewriteCandidate<'_>> = seq
+            // Run `@@…$dnsrewrite` cancellations on zero-allocation borrowed views first so
+            // cancelled rewrite payloads are never decoded or copied.
+            let left = filter_rewrite_exceptions(&seq);
+            let decoded_left: Vec<(usize, DnsRewrite)> = left
                 .iter()
-                .filter_map(|c| {
-                    Some(RewriteCandidate {
-                        rewrite: c.rule.dnsrewrite.as_ref()?,
-                        important: important(c.rule.flags),
-                        exception: c.rule.flags.intersects(Flags::ALL_ALLOW),
-                    })
-                })
+                .filter_map(|&seq_idx| Some((seq_idx, seq.get(seq_idx)?.rule.dnsrewrite()?)))
                 .collect();
-            let (left, _) = apply_rewrite_exceptions_by(&cands);
-            let left_rw: Vec<&picket_rules::rewrite::DnsRewrite> = left
-                .iter()
-                .filter_map(|&i| cands.get(i).map(|c| c.rewrite))
-                .collect();
+            let left_rw: Vec<&DnsRewrite> = decoded_left.iter().map(|(_, rw)| rw).collect();
             if let Some((answer, used)) = merge_rewrites(&left_rw) {
                 let self_cname = matches!(&answer, RewriteAnswer::Cname(c) if c.as_bytes() == text);
                 if !self_cname {
                     let reason = used
                         .first()
-                        .and_then(|&u| left.get(u))
-                        .and_then(|&i| seq.get(i))
+                        .and_then(|&u| decoded_left.get(u))
+                        .and_then(|&(i, _)| seq.get(i))
                         .map(|c| c.src.reason(None));
                     return Decision {
                         outcome: self.finish(Outcome::Rewrite(answer)),
@@ -1650,7 +1631,7 @@ impl Bundle {
         // 2. The top level among matches other than rewrites and mappings.
         let mut top: Option<(Level, u32, Source<'_>)> = g.top_plain();
         for c in &g.rich {
-            if c.rule.dnsrewrite.is_some() || c.rule.hosts_ip.is_some() {
+            if c.rule.has_dnsrewrite() || c.rule.has_hosts_ip() {
                 continue;
             }
             let Some(l) = c.applying.top_level() else { continue };
@@ -1678,7 +1659,7 @@ impl Bundle {
         let mut ips: Vec<IpAddr> = Vec::new();
         let mut reason = None;
         for c in &g.rich {
-            if let Some(ip) = c.rule.hosts_ip {
+            if let Some(ip) = c.rule.hosts_ip() {
                 ips.push(ip);
                 if reason.is_none() {
                     reason = Some(c.src.reason(Some(Level::Block)));
@@ -1886,6 +1867,51 @@ fn go_ipv6_text(a: &std::net::Ipv6Addr, out: &mut [u8; IPV6_TEXT_CAP]) -> usize 
         i = i.saturating_add(1);
     }
     n
+}
+
+/// Applies `@@…$dnsrewrite` cancellations on zero-allocation borrowed rewrite views, returning
+/// surviving indices into `seq` without decoding or copying cancelled rewrite payloads.
+///
+/// Mirrors `picket_rules::rewrite::apply_rewrite_exceptions_by` (and AdGuard `urlfilter`, verified
+/// by `urlfilter_expectations_replay`), including leaving `i` unadjusted after `retain`.
+fn filter_rewrite_exceptions(seq: &[&RichCand<'_>]) -> Vec<usize> {
+    let borrowed: SmallVec<[(usize, crate::rich::DnsRewriteRef<'_>, bool, bool); 4]> = seq
+        .iter()
+        .enumerate()
+        .filter_map(|(seq_idx, c)| {
+            let rw = c.rule.dnsrewrite_ref()?;
+            let f = c.rule.flags();
+            Some((seq_idx, rw, important(f), f.intersects(Flags::ALL_ALLOW)))
+        })
+        .collect();
+    let mut live: Vec<usize> = (0..borrowed.len()).collect();
+    let mut i = 0usize;
+    while let Some(&pos) = live.get(i) {
+        let Some(&(_, exc_rw, exc_imp, exc_is_allow)) = borrowed.get(pos) else {
+            break;
+        };
+        if !exc_is_allow {
+            i = i.saturating_add(1);
+            continue;
+        }
+        live.remove(i);
+        if exc_rw.is_empty() {
+            if exc_imp {
+                live.clear();
+            } else {
+                live.retain(|&j| borrowed.get(j).is_some_and(|c| c.2));
+            }
+        } else {
+            live.retain(|&j| {
+                borrowed
+                    .get(j)
+                    .is_none_or(|&(_, nr_rw, nr_imp, _)| !exc_rw.cancels(&nr_rw, exc_imp, nr_imp))
+            });
+        }
+    }
+    live.into_iter()
+        .filter_map(|pos| borrowed.get(pos).map(|&(seq_idx, _, _, _)| seq_idx))
+        .collect()
 }
 
 fn write_decimal(b: u8, out: &mut [u8; 3]) -> usize {

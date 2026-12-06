@@ -211,18 +211,28 @@ fn rich_nested_lists_are_bounded_and_counted() {
         seg.memory_usage()
     );
     drop(seg);
-    // (b) A `$denyallow` list of one-letter names whose parsed form passes the memory cap (a
-    // 24-byte name plus its allocation each): refused while parsing, its peak near the cap.
+    // (b) A `$denyallow` list of one-letter names: flat arena storage keeps 2M entries to ~4 MiB
+    // instead of blowing past MAX_RICH_MEMORY, and a tighter budget stops it mid-parse near the
+    // limit.
     let n = MAX_RICH_MEMORY / 48;
     let doc = one_rule(&format!("\"denyallow\":{}", list("\"a\"", n)));
-    let (r, used) = peak(|| RichSegment::from_bytes(&doc));
+    let limit = 2 * 1024 * 1024;
+    let (r, used) = peak(|| RichSegment::from_bytes_within(&doc, limit));
     assert!(matches!(r, Err(RichError::Limits)), "{r:?}");
     assert!(
-        used < (MAX_RICH_MEMORY as isize) * 3 / 2,
-        "denyallow peaked at {} MiB",
-        used / MIB
+        used < (limit as isize) * 3 / 2,
+        "denyallow peaked at {} KiB under {} KiB limit",
+        used / 1024,
+        limit / 1024
     );
-    // … and a smaller one loads, reported as what it holds.
+    // … and under the default budget it loads compactly, reported as what it holds.
+    let (seg, h) = held(|| RichSegment::from_bytes(&doc).unwrap());
+    assert!(
+        close(seg.memory_usage(), &h),
+        "denyallow (2M): reported {}, held {h:?}",
+        seg.memory_usage()
+    );
+    drop(seg);
     let doc = one_rule(&format!("\"denyallow\":{}", list("\"a\"", 100_000)));
     let (seg, h) = held(|| RichSegment::from_bytes(&doc).unwrap());
     assert!(
@@ -280,13 +290,65 @@ fn rich_nested_lists_are_bounded_and_counted() {
         ents.join(","),
         linked.join(",")
     );
-    let (seg, h) = held(|| RichSegment::from_bytes(doc.as_bytes()).unwrap());
+    let (seg, h) = held(|| Arc::new(RichSegment::from_bytes(doc.as_bytes()).unwrap()));
     assert_eq!(seg.unlinked(), 0);
     assert!(
         close(seg.memory_usage(), &h),
         "realistic: reported {}, held {h:?}",
         seg.memory_usage()
     );
+    drop(seg);
+
+    // (d) 1-rule 92 B file stays strictly under 2x JSON even counting its Arc<RichSegment> shell.
+    let one =
+        br#"{"format":1,"entities":[],"rules":[{"flags":1,"dnstype":{"permitted":[1,28]}}],"sets":[[0]]}"#;
+    let (seg, h) = held(|| Arc::new(RichSegment::from_bytes(one).unwrap()));
+    assert!(
+        seg.memory_usage() < one.len() * 2,
+        "1-rule reported {} >= 2x {}",
+        seg.memory_usage(),
+        one.len()
+    );
+    assert!(
+        close(seg.memory_usage(), &h),
+        "1-rule: reported {}, held {h:?}",
+        seg.memory_usage()
+    );
+    drop(seg);
+
+    // (e) Actual sampled live heap peak stays within the reported rich_cost parse peak (+ 64 KiB
+    // allocator/serde slack), including repeated entity references with unused-entity pruning.
+    let rep_refs = list("{\"prefix\":\"tracker1\"}", 2_000);
+    let prune_doc = format!(
+        "{{\"format\":1,\"entities\":[{},{},{}],\"rules\":[{{\"flags\":1,\"denyallow_entities\":{rep_refs}}}],\"sets\":[[0]]}}",
+        ents[0], ents[1], ents[2]
+    );
+    let cost = picket_bundle::alloc::rich_cost(prune_doc.as_bytes()).unwrap();
+    let reported_peak = (cost.ram + cost.scratch - prune_doc.len() as u64) as isize;
+    let (seg, live_peak) = peak(|| RichSegment::from_bytes(prune_doc.as_bytes()).unwrap());
+    assert_eq!(seg.unlinked(), 0);
+    assert!(
+        live_peak <= reported_peak + 64 * 1024,
+        "pruning live peak {} exceeded reported parse peak {} + 64 KiB",
+        live_peak,
+        reported_peak
+    );
+    drop(seg);
+
+    // (f) Single pathological deep multi-label suffix rule (239 B <= MAX_SUFFIX_RULE, 120 labels ->
+    // 121 trie nodes) refused mid-build under a tight budget.
+    let deep_rule: String = (0..120u8)
+        .map(|i| (b'a' + (i % 26)) as char)
+        .map(|c| c.to_string())
+        .collect::<Vec<_>>()
+        .join(".");
+    assert!(deep_rule.len() <= picket_bundle::rich::MAX_SUFFIX_RULE);
+    let deep_doc = format!(
+        "{{\"format\":1,\"entities\":[{{\"prefix\":\"x\",\"rules\":[{{\"rule\":\"{deep_rule}\",\"icann\":true}}]}}],\"rules\":[],\"sets\":[]}}"
+    );
+    let (r, used) = peak(|| RichSegment::from_bytes_within(deep_doc.as_bytes(), 2048));
+    assert!(matches!(r, Err(RichError::Limits)), "{r:?}");
+    assert!(used < 32 * 1024, "deep rule peaked at {used} B under 2 KiB limit");
 }
 
 #[test]

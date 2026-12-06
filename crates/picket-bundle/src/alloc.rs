@@ -279,12 +279,13 @@ pub fn ip_chain_cost(base: Cost, v4: bool, live: &RangeLive) -> Cost {
     }
 }
 
-/// The cost of `rich.json`: what the parsed segment holds, and its file while it parses.
+/// The cost of `rich.json`: what the parsed segment holds, and its file plus any transient parse
+/// peak above the resident size while it parses.
 pub fn rich_cost(bytes: &[u8]) -> Result<Cost, crate::rich::RichError> {
-    let r = crate::rich::RichSegment::from_bytes(bytes)?;
+    let (ram, peak) = crate::rich::RichSegment::measure_cost(bytes)?;
     Ok(Cost {
-        ram: to_u64(r.memory_usage()),
-        scratch: to_u64(bytes.len()),
+        ram: to_u64(ram),
+        scratch: to_u64(bytes.len().saturating_add(peak.saturating_sub(ram))),
     })
 }
 

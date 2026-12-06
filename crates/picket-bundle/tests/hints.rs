@@ -663,3 +663,96 @@ fn ip_chains_and_bases_stay_within_their_hints() {
         }
     }
 }
+
+/// `rich_cost` and `overrides_entry` cover the cold parse peak (raw file + transient scratch above
+/// resident RAM) for both modifier-heavy rich rules and PSL-expanded entities, so a tight edge
+/// allowance sized from the head hint never fails mid-parse — whether loaded cold or through a
+/// warm `EntityCache` (including tight-headroom fallback).
+#[test]
+fn rich_and_overrides_hints_cover_parse_peak() {
+    use picket_bundle::alloc::{Allowance, rich_cost};
+    use picket_bundle::overrides::OverridesPart;
+    use picket_bundle::rich::{EntityCache, RichSegment};
+
+    let mut lines: Vec<String> = (0..500)
+        .map(|i| {
+            format!(
+                "||ad{i}.example^$dnstype=A|AAAA,client=10.0.{}.0/24,denyallow=safe{i}.example|google.*",
+                i % 250
+            )
+        })
+        .collect();
+    // Allow rules with rich modifiers + entities also populate `overrides.bin`.
+    for i in 0..50 {
+        lines.push(format!(
+            "@@||allow{i}.example^$dnstype=A|AAAA,denyallow=safe{i}.example|google.*"
+        ));
+    }
+    let compiled = rules(&lines);
+    let built = build(&compiled, &BuildOptions::new("rich-peak", BundlePurpose::Block)).unwrap();
+    let rich_ref = built.head.segment_hint(RICH);
+    let rich_id = built.head.segment(RICH).unwrap();
+    let rich_blob = built.blobs.get(rich_id).unwrap();
+
+    let cost = rich_cost(rich_blob).unwrap();
+    assert_eq!(cost.ram, rich_ref.ram);
+    assert_eq!(cost.scratch, rich_ref.scratch);
+
+    // Cold load at the exact published parse budget: (ram + scratch) - rich_blob.len().
+    let parse_budget = usize::try_from((cost.ram + cost.scratch) - rich_blob.len() as u64).unwrap();
+    let seg_cold = RichSegment::from_bytes_within(rich_blob, parse_budget).unwrap();
+    assert_eq!(seg_cold.memory_usage() as u64, cost.ram);
+    assert!(
+        cost.scratch >= rich_blob.len() as u64,
+        "scratch {} must at least hold the file {}",
+        cost.scratch,
+        rich_blob.len()
+    );
+
+    // Warm EntityCache load at the exact same published parse budget (first warms the cache,
+    // second hits the raw-section cache and must succeed even under exact tight limits).
+    let cache = EntityCache::new();
+    let seg_w1 = RichSegment::from_bytes_within_cached(rich_blob, parse_budget, Some(&cache)).unwrap();
+    let seg_w2 = RichSegment::from_bytes_within_cached(rich_blob, parse_budget, Some(&cache)).unwrap();
+    assert_eq!(seg_w1.memory_usage() as u64, cost.ram);
+    assert_eq!(seg_w2.memory_usage() as u64, cost.ram);
+    // Even under a tighter limit that forces the warm raw-section path to fall back from the
+    // slice-copy optimization to copy-free `from_reader`, it still succeeds.
+    let seg_tight_warm =
+        RichSegment::from_bytes_within_cached(rich_blob, seg_w1.memory_usage() + 64 * 1024, Some(&cache))
+            .unwrap();
+    assert_eq!(seg_tight_warm.memory_usage(), seg_w1.memory_usage());
+    // Deduplicating allocations across two segments sharing cached entity tries counts each shared
+    // trie once instead of twice.
+    let mut seen = std::collections::HashMap::new();
+    seg_w1.allocations(&mut seen);
+    let one_total: usize = seen.values().sum();
+    assert_eq!(one_total, seg_w1.memory_usage());
+    seg_w2.allocations(&mut seen);
+    let two_total: usize = seen.values().sum();
+    assert!(
+        two_total < seg_w1.memory_usage() + seg_w2.memory_usage(),
+        "shared entity tries must count once across segments: two={two_total}, sum={}",
+        seg_w1.memory_usage() + seg_w2.memory_usage()
+    );
+
+    // Same cold + warm check for `overrides.bin` carrying allow rich rules + PSL entities.
+    let ov_entry = built.head.overrides.as_ref().unwrap();
+    let ov_blob = built.blobs.get(&ov_entry.blob).unwrap();
+    for use_cache in [false, true] {
+        let a = Allowance::new(ov_entry.ram + ov_entry.scratch);
+        let file_hold = a.hold(ov_blob.len() as u64, "overrides.bin").unwrap();
+        let part = OverridesPart::load_within_cached(
+            "rich-peak".into(),
+            ov_entry,
+            ov_blob,
+            built.head.hash_seed,
+            &a,
+            use_cache.then_some(&cache),
+        )
+        .unwrap();
+        drop(file_hold);
+        assert_eq!(part.memory_usage() as u64, ov_entry.ram);
+        assert!(a.peak() <= ov_entry.ram + ov_entry.scratch);
+    }
+}

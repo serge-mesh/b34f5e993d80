@@ -58,7 +58,7 @@ use crate::bytes::{ByteReader, object_id, to_hex};
 use crate::ips::IpShardId;
 use crate::patterns::{DEFAULT_BUDGET, PatternAdmit, PatternInput, PatternSegment};
 use crate::reader::LoadError;
-use crate::rich::{RichBuilder, RichSegment, check_rich_idx};
+use crate::rich::{EntityCache, RichBuilder, RichSegment, check_rich_idx};
 use crate::value::Value;
 use crate::writer::{Blob, WriteError};
 
@@ -554,21 +554,23 @@ pub fn overrides_entry(bytes: &[u8], hash_seed: u64) -> Result<OverridesRef, Loa
     let id = object_id(bytes);
     // Measured as read, even with a rule naming an entity the file doesn't carry (which the
     // edge refuses): the figures are what the file would cost.
-    let p = OverridesPart::load(
+    let (p, rich_peak_above_ram) = OverridesPart::load(
         Arc::from("cost"),
         &id,
         bytes,
         hash_seed,
         &Allowance::unlimited(),
+        None,
         true,
     )?;
     let len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
     let patterns = u64::try_from(p.data.patterns.memory_usage()).unwrap_or(u64::MAX);
+    let rich_peak = u64::try_from(rich_peak_above_ram).unwrap_or(u64::MAX);
     Ok(OverridesRef {
         blob: id,
         size: len,
         ram: u64::try_from(p.memory_usage()).unwrap_or(u64::MAX),
-        scratch: len.saturating_add(patterns),
+        scratch: len.saturating_add(patterns.max(rich_peak)),
         pattern_cost: p.pattern_cost(),
         entities: p.entities(),
     })
@@ -683,7 +685,19 @@ impl OverridesPart {
         hash_seed: u64,
         allowance: &Allowance,
     ) -> Result<OverridesPart, LoadError> {
-        let p = Self::parse_within(head, &entry.blob, bytes, hash_seed, allowance)?;
+        Self::load_within_cached(head, entry, bytes, hash_seed, allowance, None)
+    }
+
+    /// [`OverridesPart::load_within`] reusing compiled entity tries from `cache` when present.
+    pub fn load_within_cached(
+        head: Arc<str>,
+        entry: &OverridesRef,
+        bytes: &[u8],
+        hash_seed: u64,
+        allowance: &Allowance,
+        cache: Option<&EntityCache>,
+    ) -> Result<OverridesPart, LoadError> {
+        let (p, _) = Self::load(head, &entry.blob, bytes, hash_seed, allowance, cache, false)?;
         let size = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
         if size != entry.size {
             return Err(bad(&format!(
@@ -717,7 +731,7 @@ impl OverridesPart {
         hash_seed: u64,
         allowance: &Allowance,
     ) -> Result<OverridesPart, LoadError> {
-        Self::load(head, id, bytes, hash_seed, allowance, false)
+        Self::load(head, id, bytes, hash_seed, allowance, None, false).map(|(p, _)| p)
     }
 
     fn load(
@@ -726,8 +740,9 @@ impl OverridesPart {
         bytes: &[u8],
         hash_seed: u64,
         allowance: &Allowance,
+        cache: Option<&EntityCache>,
         unlinked_ok: bool,
-    ) -> Result<OverridesPart, LoadError> {
+    ) -> Result<(OverridesPart, usize), LoadError> {
         crate::head::verify_blob(bytes, id)?;
         let mut r = ByteReader::new(bytes);
         let t = |_| bad("truncated");
@@ -821,16 +836,21 @@ impl OverridesPart {
         }
         let rich_len = usize::try_from(r.u32().map_err(t)?).map_err(|_| bad("rich.json"))?;
         let rich_bytes = r.bytes(rich_len).map_err(t)?;
-        let rich = if rich_bytes.is_empty() {
-            RichSegment::empty()
+        let (rich, rich_peak_above_ram) = if rich_bytes.is_empty() {
+            (RichSegment::empty(), 0usize)
         } else {
             let limit = usize::try_from(allowance.remaining()).unwrap_or(usize::MAX);
-            let s = RichSegment::from_bytes_within(rich_bytes, limit)?;
+            let (s, peak) = RichSegment::from_bytes_within_cached_with_peak(rich_bytes, limit, cache)?;
+            let peak_above = if unlinked_ok {
+                peak.saturating_sub(s.memory_usage())
+            } else {
+                0
+            };
             allowance.charge(
                 u64::try_from(s.memory_usage()).unwrap_or(u64::MAX),
                 "overrides.bin rich rules",
             )?;
-            s
+            (s, peak_above)
         };
         if rich.unlinked() > 0 && !unlinked_ok {
             return Err(bad(&format!(
@@ -843,10 +863,12 @@ impl OverridesPart {
             let Some(x) = rich.rule(u32::try_from(i).unwrap_or(u32::MAX)) else {
                 continue;
             };
-            if !is_allow_rule(x) {
+            if !x.is_allow_rule() {
                 return Err(bad("a rich rule isn't an allow"));
             }
-            named.extend(entity_prefixes(x));
+            x.for_each_entity_prefix(|p| {
+                named.insert(p);
+            });
         }
         let entities = u32::try_from(named.len()).unwrap_or(u32::MAX);
         drop(named);
@@ -894,20 +916,23 @@ impl OverridesPart {
             .saturating_add(v6.capacity().saturating_mul(V6_RUN))
             .saturating_add(rich.memory_usage())
             .saturating_add(patterns.memory_usage());
-        Ok(OverridesPart {
-            head,
-            blob: Arc::from(id),
-            data: Arc::new(OverridesData {
-                keys,
-                v4,
-                v6,
-                rich,
-                patterns,
-                pattern_cost,
-                entities,
-                memory,
-            }),
-        })
+        Ok((
+            OverridesPart {
+                head,
+                blob: Arc::from(id),
+                data: Arc::new(OverridesData {
+                    keys,
+                    v4,
+                    v6,
+                    rich,
+                    patterns,
+                    pattern_cost,
+                    entities,
+                    memory,
+                }),
+            },
+            rich_peak_above_ram,
+        ))
     }
 
     /// The same file as head `head`'s overrides.
@@ -927,6 +952,25 @@ impl OverridesPart {
     /// The allocation this part holds, by address with its bytes (shared parts count once).
     pub fn allocation(&self) -> (*const (), usize) {
         (Arc::as_ptr(&self.data).cast(), self.data.memory)
+    }
+
+    /// Adds this part's allocations (tables + embedded rich segment's own buffers under the
+    /// `OverridesData` pointer, plus each shared entity prefix and trie under its own `Arc`
+    /// pointer) to `seen` so keys can never collide regardless of struct field layout and shared
+    /// entity tries count once across parts.
+    pub fn allocations(&self, seen: &mut std::collections::HashMap<*const (), usize>) {
+        Self::allocations_of(&self.data, seen);
+    }
+
+    /// Same as [`OverridesPart::allocations`] from a live [`Arc<OverridesData>`] (e.g. upgraded
+    /// from [`OverridesPart::weak`] for lingering accounting).
+    pub fn allocations_of(data: &Arc<OverridesData>, seen: &mut std::collections::HashMap<*const (), usize>) {
+        let own = data
+            .memory
+            .saturating_sub(data.rich.memory_usage())
+            .saturating_add(data.rich.own_memory_usage());
+        seen.insert(Arc::as_ptr(data).cast(), own);
+        data.rich.entity_allocations(seen);
     }
 
     /// The allocation this part holds, held weakly: alive while any bundle or query holds the

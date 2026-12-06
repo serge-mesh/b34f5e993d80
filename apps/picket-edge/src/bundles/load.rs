@@ -36,13 +36,14 @@ use picket_bundle::matcher::{Bundle, Cold, ColdPart, LoadedParts};
 use picket_bundle::overrides::{OVERRIDES, OverridesPart, OverridesRef};
 use picket_bundle::page::{PAGE_SIZE, PageReader};
 use picket_bundle::reader::{
-    ColdBaseBlobs, ColdShard, HotBaseBlobs, HotShard, IpShard, LoadError, PatternsPart, load_rich_within,
+    ColdBaseBlobs, ColdShard, HotBaseBlobs, HotShard, IpShard, LoadError, PatternsPart,
+    load_rich_within_cached,
 };
 use picket_bundle::rich::RichSegment;
 
-use super::BundleManager;
 use super::pages::Owner;
 use super::store::{self, Caps, MAX_MANIFEST, StepError, Tree};
+use super::{BundleManager, FitCandidate, ServingPeak};
 use crate::edge::Edge;
 
 /// The deltas fetched and applied together (one overlay rebuild per run), by the decompressed
@@ -371,8 +372,8 @@ impl Loader<'_> {
         }
         let bytes = self.hot_blob(&id, self.cap(self.caps.file)).await?;
         let held = self.hold(u64::try_from(bytes.len()).unwrap_or(u64::MAX), "rich.json")?;
-        let (id2, a) = (id.clone(), self.allowance.clone());
-        let r = blocking(move || load_rich_within(&id2, &bytes, &a))
+        let (id2, a, entities) = (id.clone(), self.allowance.clone(), self.mgr.entity_cache());
+        let r = blocking(move || load_rich_within_cached(&id2, &bytes, &a, Some(&entities)))
             .await?
             .map_err(|e| load_err("load", "rich.json", e))?;
         drop(held);
@@ -426,17 +427,19 @@ impl Loader<'_> {
         let max = self.bound(o.size.max(1), &what)?;
         let bytes = self.hot_blob(&o.blob, max.min(self.caps.file)).await?;
         let held = self.hold(to_u64(bytes.len()), &what)?;
-        let (h, entry, seed, a) = (
+        let (h, entry, seed, a, entities) = (
             Arc::clone(head),
             o.clone(),
             self.head.head.hash_seed,
             self.allowance.clone(),
+            self.mgr.entity_cache(),
         );
         // Held to the entry's claims too (`pattern_cost`, `entities`), which the planner's
         // `layer_fits` trusted: a file that isn't what its head says fails `verify`.
-        let part = blocking(move || OverridesPart::load_within(h, &entry, &bytes, seed, &a))
-            .await?
-            .map_err(|e| load_err("load", &what, e))?;
+        let part =
+            blocking(move || OverridesPart::load_within_cached(h, &entry, &bytes, seed, &a, Some(&entities)))
+                .await?
+                .map_err(|e| load_err("load", &what, e))?;
         drop(held);
         check_ram(&what, part.memory_usage(), o.ram)?;
         Ok(part)
@@ -984,10 +987,12 @@ pub async fn admit_whole(
         edge,
         cfg,
         bundle,
-        to(ram),
+        FitCandidate::WholeHint {
+            ram: to(ram),
+            transient: to(scratch.saturating_add(margin)),
+        },
         0,
-        None,
-        to(scratch.saturating_add(margin)),
+        ServingPeak::Whole,
     )
     .await
     .map_err(|e| StepError {

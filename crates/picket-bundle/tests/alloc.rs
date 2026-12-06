@@ -39,6 +39,11 @@ fn filter_evaluation_allocates_nothing() {
         "||1.2.3.4^",
         "||2001:db8::1^",
         "||2001:db8:1::77^",
+        // Rich rules exercising $denyallow early-exit (first-match and last-match), $denyallow PSL
+        // entities (ordinary text + unusual wire labels with embedded dots), and $dnstype.
+        "||rich-da.example^$denyallow=one.rich-da.example|mid.rich-da.example|end.rich-da.example,dnstype=A|AAAA",
+        "||ent-da.example^$denyallow=google.*|safe.ent-da.example,dnstype=A",
+        "||co.uk^$denyallow=google.*",
     ]
     .iter()
     .map(|s| s.to_string())
@@ -60,9 +65,31 @@ fn filter_evaluation_allocates_nothing() {
         "adserver.tracker.net",
         "banner42.example.com",
         "abcdefghijklmnopqrstuvwxy.example",
+        "one.rich-da.example",
+        "end.rich-da.example",
+        "miss.rich-da.example",
+        "google.co.uk",
+        "sub.ent-da.example",
+        "safe.ent-da.example",
     ]
     .iter()
     .map(|n| n.split('.').map(str::as_bytes).collect())
+    .chain([
+        // Unusual wire labels containing embedded `.` bytes force `covers_labels` instead of
+        // `covers_text`, exercising zero-allocation whole-label PSL suffix matching.
+        vec![
+            b"a.b".as_slice(),
+            b"google".as_slice(),
+            b"co".as_slice(),
+            b"uk".as_slice(),
+        ],
+        vec![
+            b"a.b".as_slice(),
+            b"other".as_slice(),
+            b"co".as_slice(),
+            b"uk".as_slice(),
+        ],
+    ])
     .collect();
     let qnames: Vec<picket_wire::QName> = ["x.y.ads.example.com", "www.nothing.example.net"]
         .iter()
@@ -118,7 +145,20 @@ fn filter_evaluation_allocates_nothing() {
         0,
         "allocations and reallocations: {stats:?}"
     );
-    // Per round: x.y.ads, exact, adserver.tracker, banner42, the 20-shortcut name, 1.2.3.4,
-    // 2001:db8::1 and 2001:db8:1::77.
-    assert_eq!(blocks, 100 * 8, "the lookups did match");
+    // Per round: the 8 baseline blocks plus miss.rich-da.example, sub.ent-da.example, and
+    // [a.b, other, co, uk] (while one.rich-da.example, end.rich-da.example, safe.ent-da.example,
+    // google.co.uk, and [a.b, google, co, uk] are exempted by $denyallow / entity).
+    assert_eq!(
+        l.bundle
+            .lookup_labels(&[b"a.b", b"google", b"co", b"uk"], &ctx)
+            .outcome,
+        picket_rules::matcher::Outcome::None
+    );
+    assert_eq!(
+        l.bundle
+            .lookup_labels(&[b"a.b", b"other", b"co", b"uk"], &ctx)
+            .outcome,
+        picket_rules::matcher::Outcome::Block
+    );
+    assert_eq!(blocks, 100 * 11, "the lookups did match");
 }

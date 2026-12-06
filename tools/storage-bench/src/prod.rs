@@ -195,7 +195,7 @@ fn canonical_rich_set(rich: &RichSegment, cache: &mut RichDigests, idx: u32) -> 
                 let r = rich
                     .rule(rid)
                     .ok_or_else(|| anyhow!("rich set {idx} references unknown rule id {rid}"))?;
-                let d = *blake3::hash(&serde_json::to_vec(r)?).as_bytes();
+                let d = *blake3::hash(&serde_json::to_vec(&r.to_rich_rule())?).as_bytes();
                 cache.rules.insert(rid, d);
                 d
             }

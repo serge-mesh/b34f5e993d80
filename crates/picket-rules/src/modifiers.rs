@@ -139,15 +139,19 @@ impl ClientSet {
             return true;
         }
         match ctx.client_ip {
-            Some(ip) => self
-                .nets
-                .iter()
-                .filter(|n| !n.starts_with(V4_MAPPED_PREFIX))
-                .filter_map(|n| IpRange::parse(n))
-                .any(|r| r.contains(canonical_ip(ip))),
+            Some(ip) => {
+                let canon = canonical_ip(ip);
+                self.nets.iter().any(|n| client_net_matches(n, canon))
+            }
             None => false,
         }
     }
+}
+
+/// True when `net` (a CIDR entry as stored in [`ClientSet::nets`]) is matchable and contains
+/// `canonical` (from [`crate::ip::canonical_ip`]). IPv4-mapped IPv6 entries never match.
+pub fn client_net_matches(net: &str, canonical: IpAddr) -> bool {
+    !net.starts_with(V4_MAPPED_PREFIX) && IpRange::parse(net).is_some_and(|r| r.contains(canonical))
 }
 
 /// How an IPv4-mapped client entry is written (`::ffff:10.0.0.1/128`); such entries never match.

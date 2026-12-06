@@ -20,7 +20,7 @@ a92d0bd, results.
 | Cold pages | Front coding with restarts every 16 rows and no row cap used 11.92 B/key and averaged 13.5 row comparisons for both hits and misses. The capped prototype used 20.51 B/key. The hashfull control used 69 B/key. [Page measurements](../../tools/plan153/pages.md) |
 | SQLite cold shards | Reject the extra dependency and per-database cache. At scale13 the local lookup p99 was 24.6 µs against 1.8 µs for the page primitive. SQLite control, components.csv in evidence.zip |
 | Delta encoding | Choose gzip binary with front-coded keys. The prototype found plain binary larger on the wire than JSON on real keys. At the replay-ready boundary front coding matched plain binary's peak memory and used 51.0% and 42.8% less than JSON in the two cases. The earlier 81–88% saving measured cumulative allocation. [Prototype](../../tools/plan153/deltas.md), [decoder gate and live trials](../../tools/plan153/delta-replay-gate.md) |
-| IP and rich data | Switch IP range deltas to gzip binary codec 2 (`PKTD\x02\x03`, `FORMAT` 5 → 6), replacing JSON lines so key, verdict and IP deltas share one bounded binary framing with fixed-width little-endian addresses and one op-table allocation. Measured through the production listed path against the retired codec (§7 item 4), codec 2 takes 0.51–0.81× the wire and decodes 1.8–12.2× faster, with 6–8 allocations a shard against 4.0–5.2 per operation: settled. Keep `rich.json` for now. A modifier-heavy list charges 4.7–6.1× its `rich.json` bytes, past §7's 2× line on every fixture, and a list with `$denyallow` PSL entities takes an estimated 22–25 ms to parse the segment (wall time in a parse-only harness, its 10 ms-tick CPU reading 20–30 ms; parse CPU inside an activation wasn't measured), far past 5% of its 44–51 ms activation (parse and drop come to an estimated 58–62% of that activation's CPU; 55–62% on arm64). The RAM is the in-memory structure. The CPU figures include JSON deserialization, and the entity lists carry far more JSON, so putting that cost on the `RichRule` layout and entity tries rather than the wire is a hypothesis: #67 tests it before a binary wire format is reconsidered. (Lists without entities measured 11–30% on x86_64, but against a standalone 10k-rule activation small enough to inflate the share; §7 item 5.) [Range control](../../tools/plan153/delta-replay-gate.md), [§7 items 4 and 5](../../tools/plan153/section7.md) |
+| IP and rich data | Switch IP range deltas to gzip binary codec 2 (`PKTD\x02\x03`, `FORMAT` 5 → 6), replacing JSON lines so key, verdict and IP deltas share one bounded binary framing with fixed-width little-endian addresses and one op-table allocation. Measured through the production listed path against the retired codec (§7 item 4), codec 2 takes 0.51–0.81× the wire and decodes 1.8–12.2× faster, with 6–8 allocations a shard against 4.0–5.2 per operation: settled. Keep `rich.json` (`format: 1`) and reject a binary `rich` wire format (#67): the §7 item 5 baseline charged 4.7–6.1× its `rich.json` bytes (`5.39×` on 1 rule / 92 B) and took 22–25 ms to parse a list with `$denyallow` PSL entities (estimated `58–62%` of a small activation's CPU including drop). Replacing per-rule heap `RichRule` trees with flat-arena `RichSegment` storage (64 B inline + 96 B `Arc` shell), lookup-only 12 B/node `PublicSuffixTrie`s, per-allocation budgeted streaming parse with `scratch` peak hints, and a bounded cross-update `EntityCache` brings charged RAM down to `0.35–0.47×` JSON on the 10k fixtures and `1.74×` (`160 B` incl. `Arc`) on 1 rule / 92 B, cold parse peaks from `1.33–12.97 MB` down to `86.7 KB–1.38 MB` (`0.57–0.85×` JSON), and standalone parse time (drop excluded) to `0.37–0.97 ms` without entities (estimated `0.2–2.2%` of realistic HaGeZi activation CPU) and `0.54–1.23 ms` warm with 8 PSL entities (estimated `0.4–3.7%`; `7.38–7.91 ms` when 1 of 8 entities changes, `9.97–10.58 ms` cold on first boot; paired end-to-end activation deltas also include fetch, verify, storage and rebinding): settled. [Range control](../../tools/plan153/delta-replay-gate.md), [§7 items 4 and 5](../../tools/plan153/section7.md) |
 | FST validation | Keep the current validator. The local node-once control used 490 MiB and 40.9 s against 137 MiB and 5.2 s for the current validator. components.csv in evidence.zip |
 | Base replacement | Keep incremental overlays; reject whole-base replacement by default and retiring overlays. Over 69 HaGeZi revisions (27 days), replacing the whole cold base at every revision wrote 153 MB of cold files against 2.8 MB of overlay deltas at the 16 MiB budget the edge ships with (54×; 45× by `/proc/self/io` `write_bytes`, which rounds to pages) and 43.6 MB with compactions at 1 MiB (3.5×), and a front-coded base rewrites in 0.35× the bytes of a legacy one. On one update the edge itself wrote 17× as much for a base replacement as for a layered delta. Those are cold files only, so journal and hot-shard writes come on top of both sides, and the 1 MiB margin may be narrower under production's shard caps; the 16 MiB one carries the decision. Fixed partitions stay undecided: the simulation never split or merged a shard, but under shard caps unlike production's, which says nothing either way (#29). So do physical writes, journal included, front-coded against legacy (#29). [§7 item 2](../../tools/plan153/section7.md) |
 
@@ -111,12 +111,26 @@ queries whose profile lists a split bundle, including union-mode and transitiona
 
 The hosted-runner campaign of [§7](../plans/153-activation-plan.md)
 ([`section7.md`](../../tools/plan153/section7.md), at `main` `aa1b531`) settles IP range deltas and
-whole-base replacement, above. It does not settle the rest, and #29 stays open for it: whether the
-gzip binary domain deltas regress the update window (the campaign compared each update with an
-idle window on the same build, never with `d309166` or another codec), cold-probe CPU on a
-UniFi-class gateway (its arm64 runner timed reads, not CPU, and isn't one), physical writes with
-the journal and fixed partitions, batch counts, per-batch peaks and the revert on real configs and
-a cold store (the campaign padded every case and reverted from a warm one), and the activation
-counts from deployed edges. Whether `BATCH_RESERVE` covers what it should is #88 (the RSS it was
-measured against also grew with the query traffic). #67 holds the rich-rule memory and parse cost;
-#68 has landed.
+whole-base replacement, above. #67 is also settled without changing the `rich.json` wire format
+(`FORMAT` stays 6; because Picket is pre-release with no deployed pre-#67 edges, head `ram` hints
+reflect the compact reader directly rather than preserving compatibility with the retired tree
+layout at `check_ram`): flat-arena `RichSegment` storage and lookup-only packed `PublicSuffixTrie`s
+keep charged RAM at `0.35–0.47×` JSON on the 10k fixtures and `1.74×` (`160 B` incl. `Arc`) on 1
+rule / 92 B (all under `2×`), and cold parse peaks at `0.57–0.85×` JSON (matching global-allocator
+live peaks within `0.25%` and covered by `rich_cost` / `overrides_entry` `scratch` hints). On
+realistic HaGeZi (`old.txt` → `new.txt`) + 10k rich-rule activations (`33–45 ms` delta, `137–188 ms`
+base replacement), standalone parse time with drop excluded is `0.37–0.97 ms` without entities and
+`0.54–1.23 ms` warm with `EntityCache` (an estimated `0.2–3.7%` of activation CPU, derived from
+separate standalone parse and activation measurements rather than an isolated in-activation CPU
+breakdown); paired A/B live activations (`rich.json` changed vs unchanged, measuring end-to-end
+activation deltas including blob fetch, verification, storage and shard rebinding) show
+`+0.47–8.72 ms` on HaGeZi workloads and `+2.43–4.42 ms` on tiny standalone 10k-only bundles
+(`5.97–8.13 ms` total activation, where standalone warm parse is an estimated `~15%`).
+The campaign does not settle the rest, and #29 stays open for it: whether the gzip binary domain
+deltas regress the update window (the campaign compared each update with an idle window on the same
+build, never with `d309166` or another codec), cold-probe CPU on a UniFi-class gateway (its arm64
+runner timed reads, not CPU, and isn't one), physical writes with the journal and fixed partitions,
+batch counts, per-batch peaks and the revert on real configs and a cold store (the campaign padded
+every case and reverted from a warm one), and the activation counts from deployed edges. Whether
+`BATCH_RESERVE` covers what it should is #88 (the RSS it was measured against also grew with the
+query traffic). #68 has landed.

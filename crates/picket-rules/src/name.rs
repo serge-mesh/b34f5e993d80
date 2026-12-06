@@ -48,6 +48,27 @@ impl RuleName {
         Self::parse_with(text, false)
     }
 
+    /// [`RuleName::parse`] returning a borrowed slice when `text` is already normalised ASCII
+    /// lowercase without Punycode labels or a trailing dot (zero allocation on canonical input).
+    pub fn parse_cow(text: &str) -> Result<std::borrow::Cow<'_, str>, NameError> {
+        let text = text.strip_suffix('.').unwrap_or(text);
+        if text.is_empty() {
+            return Err(NameError::Empty);
+        }
+        if text.is_ascii() && text.len() > MAX_NAME_LEN {
+            return Err(NameError::TooLong);
+        }
+        let ascii = crate::hostname::ascii(text, false)?;
+        if ascii.bytes().any(|b| b.is_ascii_uppercase()) {
+            let mut owned = ascii.into_owned();
+            owned.make_ascii_lowercase();
+            check_rule_name(&owned)?;
+            return Ok(std::borrow::Cow::Owned(owned));
+        }
+        check_rule_name(&ascii)?;
+        Ok(ascii)
+    }
+
     pub(crate) fn parse_with(text: &str, strict: bool) -> Result<RuleName, NameError> {
         let text = text.strip_suffix('.').unwrap_or(text);
         if text.is_empty() {
@@ -316,13 +337,18 @@ impl OwnedName {
 /// subdomain. Labels compare ASCII-case-insensitively; a label holding a `.` byte never equals one
 /// of `name`'s labels, which hold none (rules.md §3).
 pub fn labels_within(labels: &[&[u8]], name: &RuleName) -> bool {
-    let n = name.label_count();
+    labels_within_str(labels, name.as_str())
+}
+
+/// [`labels_within`] against an already-normalised dotted rule name string.
+pub fn labels_within_str(labels: &[&[u8]], name: &str) -> bool {
+    let n = name.split('.').count();
     if labels.len() < n {
         return false;
     }
     let tail = labels.get(labels.len().saturating_sub(n)..).unwrap_or(&[]);
     tail.iter()
-        .zip(name.labels())
+        .zip(name.split('.'))
         .all(|(q, r)| q.eq_ignore_ascii_case(r.as_bytes()))
 }
 
