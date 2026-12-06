@@ -352,6 +352,34 @@ async fn ip_overlays_count_against_the_overlay_budget() {
     assert_eq!(decide(&b, &pages, &Q::ip("10.0.0.3")), "none");
 }
 
+/// A base's age counts on the build's own clock, the one that stamps it (bundles.md §5: a base
+/// older than `MAX_BASE_AGE_DAYS` is rebuilt). With the build time pinned well before the real
+/// date, as these tests pin it, the next small change is still a delta: measured against the real
+/// clock instead, every base turned old on a calendar date and was rebuilt on each build.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_bases_age_counts_on_the_builds_own_clock() {
+    let c = core().await;
+    let pinned = jiff::Timestamp::now()
+        - jiff::SignedDuration::from_hours(24 * (picket_core::compiler::assemble::MAX_BASE_AGE_DAYS + 1));
+    c.state
+        .compiler
+        .set_fixed_time(Some(picket_api::time::format_micros(&pinned)));
+    manual_feed(&c, "fa", json!({})).await;
+    put_entity(
+        &c,
+        "bundles",
+        "ba",
+        json!({"id": "ba", "name": "ba", "feeds": [{"feed": "fa"}]}),
+    )
+    .await;
+    save(&c, "fa", "||ba.example^\n").await;
+    build(&c, "ba").await.unwrap();
+    save(&c, "fa", "||ba.example^\n||ba2.example^\n").await;
+    let h = build(&c, "ba").await.unwrap();
+    let (_, _, head) = load(&c, &h);
+    assert!(!head.shards[0].deltas.is_empty(), "the change is a delta, not a rebuilt base");
+}
+
 /// The overlay budget weighs every overlay on the edge, largest first (review round 1, CP6;
 /// bundles.md §5): another bundle's larger overlay is requested as its compaction build, and the
 /// build in hand rebuilds its own shard so it never publishes past the budget.

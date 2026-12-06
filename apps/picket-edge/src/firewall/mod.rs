@@ -570,6 +570,8 @@ pub struct FwClient {
     /// When the helper became unreachable (while needed), ms since `base`; 0: reachable.
     down_since: AtomicU64,
     full_event: Mutex<HashMap<SetId, Instant>>,
+    /// The device each address was last seen with ([`Self::owner_mac`]): kept while the address
+    /// is out of the neighbour table. Locked last (after the shadow map and `inflight`).
     addr_owner: Mutex<HashMap<IpAddr, Mac>>,
     neighbours: Arc<Neighbours>,
     interfaces: Arc<Interfaces>,
@@ -974,15 +976,7 @@ impl FwClient {
                 let want = flight.as_ref().map_or(r.dns_exp, |f| f.want);
                 let mut dns_owner = flight.as_ref().map_or(r.dns_owner, |f| f.dns_owner);
                 let revoked = flight.as_ref().is_some_and(|f| f.revoked);
-                let current = op.key.src.and_then(|ip| {
-                    self.neighbours.mac_of(&ip).or_else(|| {
-                        self.addr_owner
-                            .lock()
-                            .unwrap_or_else(|p| p.into_inner())
-                            .get(&ip)
-                            .copied()
-                    })
-                });
+                let current = op.key.src.and_then(|ip| self.owner_mac(&ip));
                 let mut stale = revoked;
                 if let (Some(ip), Some(mac)) = (op.key.src, current) {
                     let owner = owner_of_mac(&mac);
@@ -1694,17 +1688,7 @@ impl FwClient {
         if keys.is_empty() {
             return Err("the device has no address in the IP's family".into());
         }
-        // A grant can precede the maintenance subscriber's first poll. Remember its
-        // known MAC so startup catch-up can recognise a later move, even if the first
-        // Gained event was missed. Never overwrite ownership already learned by a watch.
-        if let Some(mac) = crate::neighbours::parse_mac(owner_text) {
-            let mut owners = self.addr_owner.lock().unwrap_or_else(|p| p.into_inner());
-            for key in &keys {
-                if let Some(ip) = key.src {
-                    owners.entry(ip).or_insert(mac);
-                }
-            }
-        }
+        let device_mac = crate::neighbours::parse_mac(owner_text);
         let now = self.now_s();
         let allow_exp = now + secs;
         let owner = owner_of(owner_text);
@@ -1716,18 +1700,31 @@ impl FwClient {
         let mut rxs = Vec::with_capacity(keys.len());
         let prev: Vec<Option<shadow::Entry>> = {
             let mut sh = self.shadow();
-            let neighbours = self.neighbours.snapshot();
-            if keys.iter().any(|k| {
-                k.src
-                    .and_then(|ip| neighbours.by_ip.get(&ip))
-                    .is_some_and(|mac| owner_of_mac(mac) != owner)
-            }) {
+            if keys
+                .iter()
+                .any(|k| k.src.is_some_and(|ip| !self.holds(owner, &ip)))
+            {
                 return Err("the device's address changed owner".into());
             }
             let new =
                 u32::try_from(keys.iter().filter(|k| sh.live(k, now).is_none()).count()).unwrap_or(u32::MAX);
             if !sh.room(owner, keys[0].set, new) {
                 return Err("the firewall set is full".into());
+            }
+            // A grant can precede the maintenance subscriber's first poll. Remember its
+            // known MAC so startup catch-up can recognise a later move, even if the first
+            // Gained event was missed. Never overwrite ownership already learned by a watch,
+            // only once the grant is taken (a refused one says nothing about who holds the
+            // address), and only where the table has the address as this device's: a grant
+            // the helper then refuses leaves no owner the table never showed. Under the
+            // shadow lock, as a move's cleanup records owners.
+            if let Some(mac) = device_mac {
+                let mut owners = self.addr_owner.lock().unwrap_or_else(|p| p.into_inner());
+                for ip in keys.iter().filter_map(|k| k.src) {
+                    if self.neighbours.mac_of(&ip) == Some(mac) {
+                        owners.entry(ip).or_insert(mac);
+                    }
+                }
             }
             keys.iter()
                 .map(|k| {
@@ -1759,6 +1756,44 @@ impl FwClient {
         Ok(keys)
     }
 
+    /// The device `ip` belongs to: the neighbour table's owner, else the one the firewall last
+    /// saw for it (`addr_owner`, kept while the address is out of the table). An address that
+    /// moved to another device and then aged out of the table is still that device's: nothing
+    /// may hand it back to the device it left (edge-firewall.md §1). An address never seen in the
+    /// table has no owner. Takes the `addr_owner` lock briefly (it is locked last).
+    pub(crate) fn owner_mac(&self, ip: &IpAddr) -> Option<crate::neighbours::Mac> {
+        self.owner_mac_in(&self.neighbours.snapshot(), ip)
+    }
+
+    /// [`Self::owner_mac`] against a snapshot of the neighbour table (a caller deciding several
+    /// things from one snapshot).
+    pub(crate) fn owner_mac_in(
+        &self,
+        map: &crate::neighbours::NeighbourMap,
+        ip: &IpAddr,
+    ) -> Option<crate::neighbours::Mac> {
+        let ip = ip.to_canonical();
+        map.by_ip.get(&ip).copied().or_else(|| {
+            self.addr_owner
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get(&ip)
+                .copied()
+        })
+    }
+
+    /// Whether the device with share `owner` may hold an allow on `ip`: no other device owns
+    /// the address ([`Self::owner_mac`]). The same for a device known by its MAC and one known
+    /// by an address or a client name: an address with a MAC owner is that device's.
+    fn holds(&self, owner: u64, ip: &IpAddr) -> bool {
+        self.owner_mac(ip).is_none_or(|mac| owner_of_mac(&mac) == owner)
+    }
+
+    /// [`Self::holds`] for the device with key text `device`.
+    pub(crate) fn device_holds(&self, device: &str, ip: &IpAddr) -> bool {
+        self.holds(owner_of(device), ip)
+    }
+
     /// Puts back the allow expiry `keys` had before a failed [`Self::grant_allow`] (`prev`: their
     /// live entries then), for every key it touched, acked or not: the shadow map takes the
     /// previous `allow_exp` (DNS grants keep theirs, one an answer added meanwhile included) and
@@ -1781,15 +1816,7 @@ impl FwClient {
                 }
                 let current_owner = k
                     .src
-                    .and_then(|ip| {
-                        self.neighbours.mac_of(&ip).or_else(|| {
-                            self.addr_owner
-                                .lock()
-                                .unwrap_or_else(|p| p.into_inner())
-                                .get(&ip)
-                                .copied()
-                        })
-                    })
+                    .and_then(|ip| self.owner_mac(&ip))
                     .map(|mac| owner_of_mac(&mac));
                 // A replacement can fail after maintenance has revoked the old device's
                 // access. Its saved expiry is usable only by the address's current owner.
@@ -1817,40 +1844,50 @@ impl FwClient {
     }
 
     /// Sets the allow expiry of `keys` (a revoke: `None`; a re-time: the new expiry in seconds
-    /// from now). A lowered `max(dns_exp, allow_exp)` is sent as an `ensure` with it, or a `delete`
-    /// once it has passed (edge-firewall.md §3).
+    /// from now), whichever device holds it. A lowered `max(dns_exp, allow_exp)` is sent as an
+    /// `ensure` with it, or a `delete` once it has passed (edge-firewall.md §3). The edge itself
+    /// revokes and re-times only a device's own allow ([`Self::revoke_allow`],
+    /// [`Self::retime_allow`]).
+    #[cfg(test)]
     pub fn set_allow(&self, keys: &[FwKey], secs: Option<u64>) {
-        self.write_allow(keys, secs, None);
+        self.write_allow(keys, secs, None, false);
     }
 
-    /// Re-times `device`'s IP allow on `keys` to `secs` from now, as [`Self::set_allow`] does,
-    /// but only on a key `device` still holds the allow on and whose address the neighbour table
-    /// doesn't give another device, checked under the shadow lock with the write, so an address
+    /// Ends `device`'s IP allow on `keys`, keeping any live DNS grant: only a key whose allow
+    /// `device` still holds, checked under the shadow lock with the write. A key that moved
+    /// meanwhile and now carries the new owner's own allow keeps it (edge.md §12: allows are
+    /// per device). A lowered `max(dns_exp, allow_exp)` is sent as an `ensure` with it, or a
+    /// `delete` once it has passed (edge-firewall.md §3).
+    pub fn revoke_allow(&self, device: &str, keys: &[FwKey]) {
+        self.write_allow(keys, None, Some(device), false);
+    }
+
+    /// Re-times `device`'s IP allow on `keys` to `secs` from now (what is sent as for
+    /// [`Self::revoke_allow`]), but only on a key `device` still holds the allow on and whose address no other device owns
+    /// ([`Self::owner_mac`]), checked under the shadow lock with the write, so an address
     /// move that lands meanwhile (its cleanup takes the same lock) can't leave the new owner's
     /// key with this device's expiry (edge.md §12: allows are per device). Other keys are left
     /// as they are: their move cleanup has run or is queued behind this.
     pub fn retime_allow(&self, device: &str, keys: &[FwKey], secs: u64) {
-        self.write_allow(keys, Some(secs), Some(device));
+        self.write_allow(keys, Some(secs), Some(device), true);
     }
 
-    fn write_allow(&self, keys: &[FwKey], secs: Option<u64>, device: Option<&str>) {
-        if !self.needed() {
+    /// Writes the allow expiry of `keys`; with `device`, only where `device` holds the allow,
+    /// and with `on_its_address` also only where the address is still `device`'s.
+    fn write_allow(&self, keys: &[FwKey], secs: Option<u64>, device: Option<&str>, on_its_address: bool) {
+        if keys.is_empty() || !self.needed() {
             return;
         }
         let now = self.now_s();
         let new_allow = secs.map(|s| now + s).unwrap_or(0);
-        let guard = device.map(|d| (owner_of(d), crate::neighbours::parse_mac(d)));
+        let guard = device.map(owner_of);
         let mut out = Outbox::new(self);
         {
             let mut sh = self.shadow();
             for k in keys {
                 let Some(e) = sh.get(k).copied() else { continue };
-                if let Some((owner, mac)) = guard {
-                    let moved = mac.is_some_and(|m| {
-                        k.src
-                            .and_then(|ip| self.neighbours.mac_of(&ip))
-                            .is_some_and(|o| o != m)
-                    });
+                if let Some(owner) = guard {
+                    let moved = on_its_address && k.src.is_some_and(|ip| !self.holds(owner, &ip));
                     if e.allow_owner != Some(owner) || moved {
                         continue;
                     }
@@ -1891,10 +1928,7 @@ impl FwClient {
                 let allow_exp = now + left;
                 let owner = owner_of(&a.device);
                 for k in crate::bypass::allow_keys(&a) {
-                    if k.src
-                        .and_then(|ip| self.neighbours.mac_of(&ip))
-                        .is_some_and(|mac| owner_of_mac(&mac) != owner)
-                    {
+                    if k.src.is_some_and(|ip| !self.holds(owner, &ip)) {
                         continue;
                     }
                     let cur = sh.live(&k, now).map(|e| e.exp()).unwrap_or(0);
@@ -4377,6 +4411,178 @@ mod tests {
         );
         let a1 = c.allows.list().into_iter().find(|s| s.allow_id == "a-1").unwrap();
         assert!(!a1.addresses.contains(&x.to_string()), "{:?}", a1.addresses);
+    }
+
+    /// edge-firewall.md §1: an address that moved to another device stays that device's once it
+    /// ages out of the neighbour table. The device it left can't be granted it again (an
+    /// extension or re-check holding an older copy of its addresses would ask), nor get it back
+    /// from a replay of a stored allow that still lists it — whether that device is known by its
+    /// MAC or by an address. An address never seen in the table has no owner to keep it from.
+    #[tokio::test]
+    async fn an_address_that_moved_and_aged_out_is_not_granted_back_to_the_device_it_left() {
+        let f = fake(Duration::ZERO);
+        let c = client(&f.path);
+        ready(&c).await;
+        let (a, b) = ([0xaa, 0, 0, 0, 0, 1], [0xbb, 0, 0, 0, 0, 2]);
+        let (x, y, z): (IpAddr, IpAddr, IpAddr) = (
+            "192.168.1.50".parse().unwrap(),
+            "192.168.1.51".parse().unwrap(),
+            "192.168.1.52".parse().unwrap(),
+        );
+        let (dst, dst2): (IpAddr, IpAddr) = (
+            "100.100.100.100".parse().unwrap(),
+            "100.100.100.101".parse().unwrap(),
+        );
+        let key = |src, dst| FwKey {
+            set: SetId::pair(true),
+            src: Some(src),
+            dst,
+        };
+        c.neighbours.replace(&[(x, a), (y, a)]);
+        c.neighbour_event(NeighbourEvent::Gained { mac: a, ip: x });
+        c.neighbour_event(NeighbourEvent::Gained { mac: a, ip: y });
+        // x moves to b, then ages out of the table.
+        c.neighbours.replace(&[(x, b), (y, a)]);
+        c.neighbour_event(NeighbourEvent::Gained { mac: b, ip: x });
+        c.neighbours.replace(&[(y, a)]);
+        let a_text = crate::neighbours::format_mac(&a);
+        assert_eq!(
+            c.grant_allow(&a_text, &[x, y], dst, 600).await.unwrap_err(),
+            "the device's address changed owner"
+        );
+        assert!(
+            c.live_exp(&key(x, dst)).is_none(),
+            "nothing granted on b's address"
+        );
+        assert!(
+            c.live_exp(&key(y, dst)).is_none(),
+            "a refused grant is all or nothing"
+        );
+        // A stored allow of a's that still lists x (written by a request that raced the move).
+        let mut stored = crate::allows::tests::allow("a-1", picket_api::logs::AllowKind::Ip, 600);
+        stored.device = a_text.clone();
+        stored.source_addr = y.to_string();
+        stored.target = dst2.to_string();
+        stored.addresses = vec![x.to_string(), y.to_string()];
+        c.allows.upsert(stored).unwrap();
+        c.replay_allows();
+        assert!(
+            c.live_exp(&key(x, dst2)).is_none(),
+            "the replay leaves b's address out"
+        );
+        assert!(c.live_exp(&key(y, dst2)).is_some(), "and re-sends a's own");
+        // A device known by an address can't take an address another device was last seen with
+        // either; one the table never showed is free.
+        assert!(c.grant_allow(&x.to_string(), &[x], dst, 600).await.is_err());
+        c.grant_allow(&z.to_string(), &[z], dst, 600).await.unwrap();
+    }
+
+    /// An address that moved away and came back is its first device's again, also once it has
+    /// aged out of the table: the last owner seen is the one it came back to.
+    #[tokio::test]
+    async fn an_address_that_came_back_is_granted_to_its_device_again() {
+        let f = fake(Duration::ZERO);
+        let c = client(&f.path);
+        ready(&c).await;
+        let (a, b) = ([0xaa, 0, 0, 0, 0, 1], [0xbb, 0, 0, 0, 0, 2]);
+        let x: IpAddr = "192.168.1.50".parse().unwrap();
+        for owner in [a, b, a] {
+            c.neighbours.replace(&[(x, owner)]);
+            c.neighbour_event(NeighbourEvent::Gained { mac: owner, ip: x });
+        }
+        c.neighbours.replace(&[]);
+        let a_text = crate::neighbours::format_mac(&a);
+        c.grant_allow(&a_text, &[x], "100.100.100.100".parse().unwrap(), 600)
+            .await
+            .unwrap();
+        let b_text = crate::neighbours::format_mac(&b);
+        assert!(
+            c.grant_allow(&b_text, &[x], "100.100.100.101".parse().unwrap(), 600)
+                .await
+                .is_err()
+        );
+    }
+
+    /// Revoking a device's own allow ends it: the entry goes once no DNS grant keeps it.
+    #[tokio::test]
+    async fn revoking_a_devices_own_allow_ends_it() {
+        let f = fake(Duration::ZERO);
+        let c = client(&f.path);
+        ready(&c).await;
+        let a = [0xaa, 0, 0, 0, 0, 1];
+        let x: IpAddr = "192.168.1.50".parse().unwrap();
+        c.neighbours.replace(&[(x, a)]);
+        c.neighbour_event(NeighbourEvent::Gained { mac: a, ip: x });
+        let a_text = crate::neighbours::format_mac(&a);
+        let keys = c
+            .grant_allow(&a_text, &[x], "100.100.100.100".parse().unwrap(), 600)
+            .await
+            .unwrap();
+        c.revoke_allow(&a_text, &keys);
+        assert!(c.live_exp(&keys[0]).is_none());
+        assert!(
+            until(Duration::from_secs(3), || f
+                .st()
+                .deleted
+                .iter()
+                .any(|e| e.src == Some(x)))
+            .await,
+            "the kernel entry is deleted"
+        );
+    }
+
+    /// A refused grant says nothing about who holds its addresses: it records no owner, which a
+    /// later decision would otherwise take for the address's (edge-firewall.md §1).
+    #[tokio::test]
+    async fn a_refused_allow_grant_records_no_owner() {
+        let f = fake(Duration::ZERO);
+        let c = client(&f.path);
+        ready(&c).await;
+        let (a, b) = ([0xaa, 0, 0, 0, 0, 1], [0xbb, 0, 0, 0, 0, 2]);
+        let w: IpAddr = "192.168.1.60".parse().unwrap();
+        // The table has w as b's; no neighbour event has recorded an owner yet.
+        c.neighbours.replace(&[(w, b)]);
+        let a_text = crate::neighbours::format_mac(&a);
+        assert!(
+            c.grant_allow(&a_text, &[w], "100.100.100.100".parse().unwrap(), 600)
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            c.addr_owner.lock().unwrap().get(&w),
+            None,
+            "the refused grant recorded a as w's owner"
+        );
+    }
+
+    /// edge.md §12 (allows are per device): ending a device's allow on a key leaves the allow
+    /// the key's next owner holds on it — a record of the old device that still lists the moved
+    /// address (its copy predates the move) must not take the new owner's allow with it.
+    #[tokio::test]
+    async fn revoking_an_allow_leaves_the_next_owners_allow_on_the_same_key() {
+        let f = fake(Duration::ZERO);
+        let c = client(&f.path);
+        ready(&c).await;
+        let (a, b) = ([0xaa, 0, 0, 0, 0, 1], [0xbb, 0, 0, 0, 0, 2]);
+        let x: IpAddr = "192.168.1.50".parse().unwrap();
+        let dst: IpAddr = "100.100.100.100".parse().unwrap();
+        c.neighbours.replace(&[(x, a)]);
+        c.neighbour_event(NeighbourEvent::Gained { mac: a, ip: x });
+        let a_text = crate::neighbours::format_mac(&a);
+        let a_keys = c.grant_allow(&a_text, &[x], dst, 600).await.unwrap();
+        // x moves to b, and b gets an allow of its own on the same key.
+        c.neighbours.replace(&[(x, b)]);
+        c.neighbour_event(NeighbourEvent::Gained { mac: b, ip: x });
+        let b_text = crate::neighbours::format_mac(&b);
+        c.grant_allow(&b_text, &[x], dst, 1200).await.unwrap();
+        c.revoke_allow(&a_text, &a_keys);
+        let e = c.shadow().get(&a_keys[0]).copied();
+        assert_eq!(
+            e.and_then(|e| e.allow_owner),
+            Some(owner_of(&b_text)),
+            "b's allow survives a's revocation: {e:?}"
+        );
+        assert!(c.live_exp(&a_keys[0]).is_some());
     }
 
     #[tokio::test]

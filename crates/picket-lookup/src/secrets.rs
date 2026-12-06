@@ -3,7 +3,8 @@
 //! a secret value never reaches a log, a detail, an error or the UI (README §2 "Secrets").
 //! Redaction knows every form the code can write a value in (as written, JSON-escaped,
 //! Rust-quoted, URL-serialised, form- and percent-encoded) and also checks percent-decoded text;
-//! a value shorter than [`MIN_SUBSTRING_SECRET`] is redacted only as a whole token.
+//! a value, or a form of it, shorter than [`MIN_SUBSTRING_SECRET`] is redacted only as a whole
+//! token.
 //!
 //! Every value [`resolve`] fills in is also remembered process-wide (the newest
 //! [`MAX_REMEMBERED`]), so `Debug` output of a type holding a resolved config or request, which
@@ -196,16 +197,27 @@ struct Remembered {
 }
 
 impl Remembered {
-    /// Adds `used` to the pairs (bounded: the oldest go first).
+    /// Adds `used` to the pairs, as the newest: a pair already held moves to the newest end, so
+    /// the bound drops the pairs resolved longest ago, not a value just resolved again.
     fn add(&mut self, used: &[(String, String)]) {
-        let fresh: Vec<&(String, String)> = used
-            .iter()
-            .filter(|u| !u.1.is_empty() && !self.pairs.contains(u))
-            .collect();
-        if fresh.is_empty() {
+        let mut added = false;
+        for u in used.iter().filter(|u| !u.1.is_empty()) {
+            match self.pairs.iter().position(|p| p == u) {
+                Some(i) => {
+                    let p = self.pairs.remove(i);
+                    self.pairs.push(p);
+                }
+                None => {
+                    self.pairs.push(u.clone());
+                    added = true;
+                }
+            }
+        }
+        // Moved pairs leave the values, so the redactor masks them as before (a value two names
+        // share may keep the older name until the next rebuild).
+        if !added {
             return;
         }
-        self.pairs.extend(fresh.into_iter().cloned());
         let over = self.pairs.len().saturating_sub(MAX_REMEMBERED);
         self.pairs.drain(..over);
         self.redactor = Arc::new(Redactor::new(self.pairs.clone()));
@@ -287,7 +299,8 @@ const URL_SET: &AsciiSet = &NON_ALPHANUMERIC
 /// A secret shorter than this (bytes) is redacted only as a whole token: where the bytes on
 /// either side of it are not letters, digits, `-` or `_` (or the text ends). Matching a very
 /// short value anywhere would rewrite every message and drop every detail holding its
-/// characters; a longer one is redacted wherever it appears.
+/// characters; a longer one is redacted wherever it appears. So is a form of a longer one that
+/// is this short (URL serialisation drops dot segments and tabs and line breaks).
 pub const MIN_SUBSTRING_SECRET: usize = 8;
 
 /// The forms a secret value can take in text the code produces (README §2 "Secrets"): as
@@ -370,11 +383,20 @@ impl Needle {
         let mut out = String::with_capacity(text.len());
         let mut done = 0;
         let mut found = false;
+        // A side the needle itself ends in a delimiter needs no boundary there ("abc123/" in
+        // ".../abc123/example.com"); a needle of delimiters alone needs both, or "/" would match
+        // every slash.
+        let nb = needle.as_bytes();
+        let delimiters_only = !nb.iter().copied().any(token_byte);
+        let check_before = delimiters_only || nb.first().copied().is_some_and(token_byte);
+        let check_after = delimiters_only || nb.last().copied().is_some_and(token_byte);
         for (i, _) in text.match_indices(needle) {
             let end = i + needle.len();
             let before = i.checked_sub(1).and_then(|j| bytes.get(j)).copied();
             let after = bytes.get(end).copied();
-            if before.is_some_and(token_byte) || after.is_some_and(token_byte) {
+            if (check_before && before.is_some_and(token_byte))
+                || (check_after && after.is_some_and(token_byte))
+            {
                 continue;
             }
             out.push_str(text.get(done..i).unwrap_or(""));
@@ -406,14 +428,20 @@ impl Redactor {
                 continue;
             }
             let reference = format!("{SECRET_PREFIX}{name}}}");
-            let whole_token = value.len() < MIN_SUBSTRING_SECRET;
             for text in encodings(&value) {
-                if !needles.iter().any(|n| n.text == text) {
-                    needles.push(Needle {
+                // A form shorter than the value (URL serialisation drops dot segments, tabs and
+                // line breaks: "12345678/../a" becomes "a") is as short as any short value, and
+                // matched within words it would replace every occurrence of a common string.
+                let whole_token = value.len() < MIN_SUBSTRING_SECRET || text.len() < MIN_SUBSTRING_SECRET;
+                // A form two values share (a short value's escaped form can be a longer one's
+                // raw form) is matched within words if either value needs that.
+                match needles.iter_mut().find(|n| n.text == text) {
+                    Some(n) => n.whole_token &= whole_token,
+                    None => needles.push(Needle {
                         text,
                         reference: reference.clone(),
                         whole_token,
-                    });
+                    }),
                 }
             }
         }
@@ -489,6 +517,79 @@ mod tests {
             pairs[20].1,
             "the redactor follows the eviction"
         );
+    }
+
+    /// The bound drops the pairs resolved longest ago: a pair resolved again moves to the
+    /// newest end, so it outlives pairs resolved once before it.
+    #[test]
+    fn a_value_resolved_again_is_kept_over_older_ones() {
+        let pair = |i: usize| (format!("n{i}"), format!("recency-test-value-n{i:04}"));
+        let mut r = Remembered::default();
+        r.add(&[pair(0), pair(1)]);
+        r.add(&[pair(0)]);
+        assert_eq!(r.pairs, [pair(1), pair(0)], "the reused pair is the newest");
+        r.add(&(2..=MAX_REMEMBERED).map(pair).collect::<Vec<_>>());
+        assert_eq!(r.pairs.len(), MAX_REMEMBERED);
+        assert!(
+            !r.pairs.contains(&pair(1)),
+            "the pair resolved once is dropped first"
+        );
+        assert_eq!(
+            r.redactor.redact(&pair(0).1),
+            "${secret:n0}",
+            "the reused value is still masked"
+        );
+    }
+
+    /// A value of eight bytes or more whose URL path form is shorter (dot segments dropped) is
+    /// redacted only where that short form stands as a whole token, not within every word.
+    #[test]
+    fn a_value_whose_url_form_is_short_spares_other_words() {
+        let red = redactor("12345678/../a");
+        assert_eq!(red.redact("data"), "data");
+        assert_eq!(
+            red.redact("x12345678/../ay"),
+            "x${secret:k}y",
+            "the value itself, anywhere"
+        );
+        assert_eq!(
+            red.redact("GET https://x/v1/a failed"),
+            "GET https://x/v1/${secret:k} failed",
+            "its short form, as a whole token"
+        );
+    }
+
+    /// A whole-token form that ends in a delimiter is masked next to a word: the delimiter is the
+    /// boundary ("abc123/\n" serialises in a URL path as "abc123/").
+    #[test]
+    fn a_short_form_ending_in_a_delimiter_is_masked_before_a_word() {
+        let red = redactor("abc123/\n");
+        assert_eq!(
+            red.redact("https://api.example/v1/abc123/example.com"),
+            "https://api.example/v1/${secret:k}example.com"
+        );
+        assert_eq!(
+            red.redact("https://api.example/v1/xabc123/"),
+            "https://api.example/v1/xabc123/"
+        );
+    }
+
+    /// A form two values share is matched within words if either value is long enough: a short
+    /// value's percent-encoded form is here a longer value's raw form, whichever comes first.
+    #[test]
+    fn a_form_two_values_share_is_matched_within_words_if_either_needs_it() {
+        for pairs in [
+            vec![("short", "a/b/c"), ("long", "a%2Fb%2Fc")],
+            vec![("long", "a%2Fb%2Fc"), ("short", "a/b/c")],
+        ] {
+            let red = Redactor::new(
+                pairs
+                    .iter()
+                    .map(|(n, v)| (n.to_string(), v.to_string()))
+                    .collect(),
+            );
+            assert!(!red.redact("xa%2Fb%2Fcy").contains("a%2Fb%2Fc"), "{pairs:?}");
+        }
     }
 
     /// Resolved values reach the process-wide record (and [`redact_resolved`]); placeholders (the
