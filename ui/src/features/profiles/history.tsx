@@ -81,7 +81,7 @@ export function ProfileHistory({ profileId }: { profileId: string }) {
                 rows={rows}
                 rowKey={(c) => String(c.id)}
                 rowLabel={(c) => `the change of ${formatTime(c.at)}`}
-                empty={<Empty title="No change to this profile is recorded.">The journal holds no change to this profile: it was made before the journal's retention, or by a restore.</Empty>}
+                empty={<Empty title="No change to this profile is recorded.">The journal holds no change to this profile: it was made before the journal's retention.</Empty>}
               />
               <Explain>
                 {whole ? "These are all the changes to this profile the journal holds." : `These are its newest ${CHANGES_READ} changes; older ones are on the History page.`} The whole journal is on the{" "}

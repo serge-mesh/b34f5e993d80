@@ -3169,15 +3169,6 @@ async fn provider_proxy_routes_downloads_and_signed_queue_operations_without_dir
         .await
         .unwrap();
     assert_eq!(refs["used_by"][0]["id"], "q");
-    let exported = ui(&c, Method::GET, "/config/export")
-        .send()
-        .await
-        .unwrap()
-        .text()
-        .await
-        .unwrap();
-    assert!(exported.contains("route-pass"));
-    assert!(!exported.contains("test%2F/@secret"));
     async fn generations(c: &Core) -> (i64, i64) {
         c.state
             .db

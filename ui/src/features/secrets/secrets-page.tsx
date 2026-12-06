@@ -27,7 +27,7 @@ export { SECRET_NAME, secretRefs, secretUsers, type SecretUser } from "@/lib/sec
 
 interface Row {
   name: string;
-  /** Stored with a value, stored without one (after a restore), or used but no source lists it. */
+  /** Stored with a value, stored without one, or used but no source lists it. */
   state: "set" | "empty" | "missing";
   /** The source that provides it (`local`: Picket's own store); empty when none lists it. */
   source: string;

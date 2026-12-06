@@ -713,7 +713,7 @@ async fn check_keys_step(
             Ok::<_, anyhow::Error>((ops, last, ordered))
         })
         .await?;
-    apply_ops_at(state, ops, Some(ctx.generation)).await?;
+    apply_ops(state, ops).await?;
     match last {
         Some(k) => {
             w.cursor = k;
@@ -726,7 +726,7 @@ async fn check_keys_step(
     }
     let done = w.keys_done && (!w.ip_too || no_ips);
     if done {
-        record_checks(state, pairs(&ctx.spec.id, &w.outcomes), Some(ctx.generation)).await?;
+        record_checks(state, pairs(&ctx.spec.id, &w.outcomes)).await?;
     }
     Ok(done)
 }
@@ -752,14 +752,14 @@ async fn check_ips_step(
             Ok::<_, anyhow::Error>((ops, next))
         })
         .await?;
-    apply_ops_at(state, ops, Some(ctx.generation)).await?;
+    apply_ops(state, ops).await?;
     match next {
         Some(n) => {
             w.ip_at = n;
             Ok(false)
         }
         None => {
-            record_checks(state, pairs(&ctx.spec.id, &w.outcomes), Some(ctx.generation)).await?;
+            record_checks(state, pairs(&ctx.spec.id, &w.outcomes)).await?;
             Ok(true)
         }
     }
@@ -977,23 +977,15 @@ pub fn safety_checks(
 }
 
 /// Records how the safety checks of `rows` ended (core.db `safety_checks`); a gone reference
-/// bundle's rows go. Nothing once a config restore committed since `generation`.
-async fn record_checks(
-    state: &SharedState,
-    rows: Vec<(String, String, Checked)>,
-    generation: Option<u64>,
-) -> Result<()> {
+/// bundle's rows go.
+async fn record_checks(state: &SharedState, rows: Vec<(String, String, Checked)>) -> Result<()> {
     if rows.is_empty() {
         return Ok(());
     }
-    let gate = state.restore.clone();
     let at = crate::util::now_ts();
     state
         .db
         .write(move |c| {
-            if generation.is_some_and(|g| !gate.is_current(g)) {
-                return Ok(());
-            }
             let tx = c.transaction()?;
             for (bundle, reference, o) in rows {
                 let (st, over, count, max) = match o {
@@ -1028,23 +1020,13 @@ async fn record_checks(
 
 /// Applies warning changes in their own transaction.
 async fn apply_ops(state: &SharedState, ops: Vec<WarnOp>) -> Result<()> {
-    apply_ops_at(state, ops, None).await
-}
-
-/// [`apply_ops`] for a build's warning check: nothing once a config restore committed since the
-/// build's setup (`generation`, core.md §2).
-async fn apply_ops_at(state: &SharedState, ops: Vec<WarnOp>, generation: Option<u64>) -> Result<()> {
     if ops.is_empty() {
         return Ok(());
     }
     let alerts = state.alerts.clone();
-    let gate = state.restore.clone();
     let ch = state
         .db
         .write(move |c| {
-            if generation.is_some_and(|g| !gate.is_current(g)) {
-                return Ok(Changes::default());
-            }
             let tx = c.transaction()?;
             let mut ch = Changes::default();
             apply(&tx, &alerts, &ops, &mut ch)?;
@@ -2081,7 +2063,7 @@ impl RecheckJob {
                             .map(|b| (b.clone(), by.clone(), o))
                             .collect(),
                     };
-                    record_checks(&self.state, rows, None).await?;
+                    record_checks(&self.state, rows).await?;
                 }
                 let matcher = self.matcher.clone();
                 let model = self.model()?;

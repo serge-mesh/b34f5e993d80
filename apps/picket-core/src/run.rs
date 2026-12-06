@@ -166,6 +166,25 @@ pub async fn open_headless_locked(
     dir_lock: instance::DataDirLock,
 ) -> Result<Headless, ExitError> {
     instance::verify_held_lock(&dir_lock, data_dir)?;
+    instance::require_marker(data_dir)?;
+    // An instance recovery installs, finishes or rolls back before anything opens a database
+    // (decision record 0240).
+    let at = crate::recovery::at_start(data_dir)?;
+    // The lock stays held until a failure is recorded: the state goes with it only once built.
+    let mut lock = Some(dir_lock);
+    let opened = open_after_recovery(data_dir, shutdown, opts, &mut lock, at.clone()).await;
+    let r = opened.map_err(|e| crate::recovery::start_failed(data_dir, &at, e));
+    drop(lock);
+    r
+}
+
+async fn open_after_recovery(
+    data_dir: &Path,
+    shutdown: CancellationToken,
+    opts: StartOptions,
+    dir_lock: &mut Option<instance::DataDirLock>,
+    at: crate::recovery::AtStart,
+) -> Result<Headless, ExitError> {
     let marker = instance::require_marker(data_dir)?;
     instance::clean_at_start(data_dir)
         .map_err(|e| failed(format!("cannot clean {}: {e:#}", data_dir.display())))?;
@@ -220,6 +239,10 @@ pub async fn open_headless_locked(
         .read(crate::settings::load)
         .await
         .map_err(|e| failed(format!("cannot read settings: {e:#}")))?;
+    let dataset = db
+        .write(|c| crate::recovery::dataset(c))
+        .await
+        .map_err(|e| failed(format!("cannot read the dataset id: {e:#}")))?;
     if lanca.zones()
         != crate::lanca::normalize_zones(&settings.lanca.zones)
             .unwrap_or_default()
@@ -290,7 +313,9 @@ pub async fn open_headless_locked(
             core_ips: ArcSwap::from_pointee(crate::net::local_ips()),
             web_cert: std::sync::OnceLock::new(),
             clock: clock.clone(),
-            dir_lock,
+            dir_lock: dir_lock
+                .take()
+                .ok_or_else(|| failed("the data directory's lock went before the state was built".into()))?,
             edges: crate::edges::Runtime::new(opts.release_dir.clone(), opts.release_keys.clone()),
             logs: Arc::new(crate::logs::Ingest::new(log_writer)),
             analysis: Arc::new(crate::logs::analysis::Analysis::new(entries.clone())),
@@ -312,7 +337,7 @@ pub async fn open_headless_locked(
             browser_extension: Arc::new(crate::web::browser_extension::Builds::new(
                 opts.browser_extension_dir.clone(),
             )),
-            restore: Arc::default(),
+            recovery: Arc::new(crate::recovery::Runtime::new(dataset, at)),
             shutdown,
             metrics_db,
             db,
@@ -329,6 +354,31 @@ pub async fn start_with(
 ) -> Result<(SharedState, RunInfo), ExitError> {
     // Until the heavy lane's worker starts, a failed start closes the lane as it drops.
     let headless = open_headless(data_dir, shutdown.clone(), opts.clone()).await?;
+    let state = headless.state().clone();
+    let started = start_opened(headless, data_dir, shutdown, opts)
+        .await
+        .map_err(|e| crate::recovery::start_failed(data_dir, &state.recovery.at_start, e))?;
+    // The recovered instance started: the install is confirmed (decision record 0240).
+    let dir = data_dir.to_path_buf();
+    let at = state.recovery.at_start.clone();
+    tokio::task::spawn_blocking(move || crate::recovery::confirm_start(&dir, &at))
+        .await
+        .map_err(|e| failed(format!("cannot confirm the instance recovery: {e}")))?
+        .map_err(|e| failed(format!("cannot confirm the instance recovery: {e:#}")))?;
+    state.recovery.set_confirmed();
+    if let Some(id) = state.recovery.at_start.validate.clone() {
+        tracing::info!(operation = %id, "validating the backup a stop interrupted");
+        crate::recovery::api::spawn_validation(state.clone(), id);
+    }
+    Ok((state, started))
+}
+
+async fn start_opened(
+    headless: Headless,
+    data_dir: &Path,
+    shutdown: CancellationToken,
+    opts: StartOptions,
+) -> Result<RunInfo, ExitError> {
     let state = headless.state().clone();
 
     // `job` UI events from the first job on, and the coalesced ones (api.md §7).
@@ -403,33 +453,23 @@ pub async fn start_with(
         Ok(n) => tracing::info!(files = n, "removed blob files no row names"),
         Err(e) => tracing::warn!(error = %format!("{e:#}"), "cannot sweep blob files no row names"),
     }
+    // Before anything that may submit a build (the edges' first render queues compactions): a
+    // build that commits finds core's publication in place.
+    state
+        .compiler
+        .set_publication(Arc::new(CorePublication(Arc::downgrade(&state))));
     crate::edges::start(&state)
         .await
         .map_err(|e| failed(format!("cannot start the edge runtime: {e:#}")))?;
-    // A config restore that stopped before its manual feeds' applied blobs ran (core.md §2): those
-    // feeds start busy, so each blob runs before the feed's saved file.
-    let restore_applied = crate::config::export::pending_applied(&state)
-        .await
-        .map_err(|e| failed(format!("cannot read the config restore's pending runs: {e:#}")))?;
-    if !restore_applied.is_empty() {
-        let busy: Vec<String> = restore_applied.iter().map(|(f, _, _, _)| f.clone()).collect();
-        state.feeds.forget_for_restore(&busy);
-    }
     crate::feeds::start(&state)
         .await
         .map_err(|e| failed(format!("cannot start the feeds runtime: {e:#}")))?;
-    crate::config::export::resume_applied(&state, &restore_applied).await;
     crate::compiler::start(&state)
         .await
         .map_err(|e| failed(format!("cannot start the bundle compiler: {e:#}")))?;
     crate::lists::start(&state)
         .await
         .map_err(|e| failed(format!("cannot start the browser lists: {e:#}")))?;
-    // A config restore that stopped before emptying the logs and metrics finishes now (core.md
-    // §2), before anything reads them.
-    crate::config::export::finish_pending(&state)
-        .await
-        .map_err(|e| failed(format!("cannot finish the config restore: {e:#}")))?;
     crate::logs::analysis::start(&state);
     crate::lookups::start(&state)
         .await
@@ -453,7 +493,7 @@ pub async fn start_with(
         data_dir = %data_dir.display(),
         "picket-core started"
     );
-    Ok((state, info))
+    Ok(info)
 }
 
 /// Core's addresses change (DHCP, interfaces): re-read them every minute, and keep the managed
@@ -576,8 +616,18 @@ fn raise_open_files_limit() {
     }
 }
 
+/// How a run ended ([`run_with_modules`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stopped {
+    /// SIGTERM or SIGINT.
+    Signal,
+    /// A planned restart (an instance recovery, decision record 0240): once the runtime has shut
+    /// down, the process re-executes itself in place ([`reexec`]).
+    Restart,
+}
+
 /// Runs until SIGTERM or SIGINT. `any_port`: see [`StartOptions::any_port`].
-pub async fn run(data_dir: PathBuf, any_port: bool) -> Result<(), ExitError> {
+pub async fn run(data_dir: PathBuf, any_port: bool) -> Result<Stopped, ExitError> {
     run_with_modules(data_dir, any_port, Default::default()).await
 }
 
@@ -585,7 +635,7 @@ pub async fn run_with_modules(
     data_dir: PathBuf,
     any_port: bool,
     modules: crate::modules::Catalogues,
-) -> Result<(), ExitError> {
+) -> Result<Stopped, ExitError> {
     raise_open_files_limit();
     let shutdown = CancellationToken::new();
     let opts = StartOptions {
@@ -593,12 +643,37 @@ pub async fn run_with_modules(
         modules,
         ..StartOptions::default()
     };
-    let (_state, _info) = start_with(&data_dir, shutdown.clone(), opts).await?;
-    wait_for_signal().await;
-    tracing::info!("stopping");
+    let (state, _info) = start_with(&data_dir, shutdown.clone(), opts).await?;
+    let restart = tokio::select! {
+        () = wait_for_signal() => false,
+        () = state.recovery.restart.requested() => true,
+    };
+    tracing::info!(restart, "stopping");
     shutdown.cancel();
     tokio::time::sleep(Duration::from_millis(200)).await;
-    Ok(())
+    Ok(if restart {
+        Stopped::Restart
+    } else {
+        Stopped::Signal
+    })
+}
+
+/// A planned restart, once the runtime has shut down: the process re-executes itself in place,
+/// so no thread, task or open file of this one outlives it and the supervisor never sees core
+/// stop. Returns only when that fails, with the error to exit 1 with: the unit's
+/// `Restart=on-failure` (and the container's restart policy) start core again.
+pub fn reexec() -> ExitError {
+    use std::os::unix::process::CommandExt;
+    let exe = match std::env::current_exe() {
+        Ok(e) => e,
+        Err(e) => return failed(format!("cannot restart: current_exe: {e}")),
+    };
+    let err = std::process::Command::new(exe)
+        .args(std::env::args_os().skip(1))
+        .exec();
+    failed(format!(
+        "cannot restart in place ({err}); exiting so the supervisor starts core again"
+    ))
 }
 
 async fn wait_for_signal() {
@@ -619,5 +694,42 @@ async fn wait_for_signal() {
             )]
             let _ = tokio::signal::ctrl_c().await;
         }
+    }
+}
+
+/// Core's publication of a committed build (`compiler::publication`, #18): the UI event, the
+/// edges, the browser lists, the warnings.
+struct CorePublication(std::sync::Weak<AppState>);
+
+impl crate::compiler::publication::Publication for CorePublication {
+    fn committed<'a>(
+        &'a self,
+        c: &'a crate::compiler::publication::Committed,
+    ) -> crate::scheduler::BoxFuture<'a, ()> {
+        Box::pin(async move {
+            let Some(state) = self.0.upgrade() else { return };
+            if let Ok(data) = serde_json::to_value(crate::web::events::BundleVersionEvent {
+                bundle: c.bundle.clone(),
+                head: c.head.clone(),
+                published: c.published,
+                stats: c.stats.clone(),
+            }) {
+                state.events.send("bundle_version", data);
+            }
+            if c.published {
+                state.edges.publisher.trigger(None);
+            }
+            state
+                .lists
+                .bundle_built(
+                    &state,
+                    &c.bundle,
+                    c.browser_changed,
+                    c.changed_keys.as_deref(),
+                    c.segments_changed,
+                )
+                .await;
+            crate::compiler::warn::bundle_built(&state, &c.bundle, c.recheck_warnings).await;
+        })
     }
 }

@@ -68,7 +68,7 @@ export function manualCore(feed = "manual-block", opts: { enabled?: boolean; con
     runs: [{ ...RUN, feed_id: feed, id: 7, version: first.version, updated_at: first.at, blob: first.blob }] as Record<string, unknown>[],
     fileReads: 0,
     statusReads: 0,
-    /** The last run id given (ids aren't reused after a restore deletes the runs). */
+    /** The last run id given (ids aren't reused). */
     lastRun: 7,
     busy: false,
     retryAt: null as string | null,
@@ -102,10 +102,10 @@ export function manualCore(feed = "manual-block", opts: { enabled?: boolean; con
     /** Another writer's one-click append (`POST file/lines`). */
     append: (line: string) => write(`${st.content}${line}\n`),
     /**
-     * A restore (config/export.rs): the file becomes the export's, with the export's own save time
-     * (`at`: it can be older than saves since), and every run is deleted.
+     * An instance recovery (decision record 0240): the file becomes the backup's, with its own save
+     * time (`at`: it can be older than saves since), and the runs the backup doesn't hold go.
      */
-    restore: (text: string, at: string) => {
+    replace: (text: string, at: string) => {
       const blob = blobOf(text);
       st.content = text;
       st.version = blob.slice(0, 16);

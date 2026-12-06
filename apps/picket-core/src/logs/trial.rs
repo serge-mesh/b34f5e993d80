@@ -491,10 +491,6 @@ pub const READY_SQL: &str = "SELECT DISTINCT p.hour, p.rowid_ FROM bundle_builds
 /// rows go, counted (`analysis_skipped{work="trial_pending"}`). Returns the records checked, or
 /// the first hour's failure once every hour of the round was tried.
 pub async fn retry_pending(state: &SharedState) -> anyhow::Result<usize> {
-    if state.restore.logs_pending() {
-        return Ok(0);
-    }
-    let generation = state.restore.generation();
     let an = state.analysis.clone();
     let waiting: Vec<String> = an
         .trial_backoff
@@ -539,7 +535,7 @@ pub async fn retry_pending(state: &SharedState) -> anyhow::Result<usize> {
         let Some(hour) = super::partition::parse_hour_key(&hk) else {
             continue;
         };
-        match retry_hour(state, generation, &model, hour, hk, list).await {
+        match retry_hour(state, &model, hour, hk, list).await {
             Ok(n) => {
                 an.trial_backoff.ok(hour);
                 done += n;
@@ -574,7 +570,6 @@ enum Fate {
 /// [`retry_pending`]; returns the records checked. An error is the hour's as a whole.
 async fn retry_hour(
     state: &SharedState,
-    generation: u64,
     model: &std::sync::Arc<crate::config::model::Model>,
     hour: jiff::Timestamp,
     hk: String,
@@ -715,14 +710,10 @@ async fn retry_hour(
             })
             .await?;
     }
-    let gate = state.restore.clone();
     let clock = state.clock.clone();
     state
         .db
         .write(move |c| {
-            if !gate.is_current(generation) {
-                return Ok(0);
-            }
             let tx = c.transaction()?;
             let mut items = Vec::new();
             let mut n = 0;

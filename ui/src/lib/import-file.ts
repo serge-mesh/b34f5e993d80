@@ -1,4 +1,4 @@
-// What Import… and config restore read (feeds.md §4, core.md §2), without holding a large file in
+// What Import… reads (feeds.md §4, core.md §2), without holding a large file in
 // React state: a chosen file is inspected from its head once, refused before it is read when core
 // couldn't take it, and its request body built once on submit, as a Blob of bounded parts (api.md
 // §7: a body may be up to 32 times the download cap).
@@ -465,7 +465,7 @@ async function* decoded(file: Blob): AsyncGenerator<string> {
 const BOM = [0xef, 0xbb, 0xbf];
 
 /**
- * A JSON document sent as it is (a JSON export, a config restore), typed as JSON whatever the
+ * A JSON document sent as it is (a JSON export), typed as JSON whatever the
  * chosen file's type (core tells an export from a file by it: api.md §7), without a leading
  * UTF-8 BOM: core reads the body as JSON and refuses one (`400 expected '{'`), while
  * `Blob.text()`, which told the dialog what the file is, drops it. A slice: nothing is copied.

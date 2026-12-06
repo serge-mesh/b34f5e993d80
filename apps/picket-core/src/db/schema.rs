@@ -5,9 +5,10 @@
 //! version isn't the one this binary was built with is refused before core opens it: exit 78,
 //! naming the file and both versions. Core never changes a file's schema in place. A release that
 //! changes a schema bumps its version, so a data directory from before it is refused; it is
-//! replaced by a new one (`picket-core init`) and a configuration export restored into that
-//! (`PUT config/export`). A missing `metrics.db` is created empty: it only holds chart data, which
-//! a restore empties too.
+//! replaced by a new one (`picket-core init`). An instance backup restores only into a release of
+//! its own schema version (decision record 0240); moving a configuration across versions is #82's.
+//! A missing `metrics.db` is created empty: it only holds chart data, which a recovery leaves out
+//! too.
 //!
 //! **Changing a schema:** edit [`CORE`]'s or [`METRICS`]'s SQL and bump its version. Tables are
 //! `STRICT` (a test checks it), and `tests` lists every table, so a table added or dropped shows
@@ -78,9 +79,12 @@ pub struct Schema {
 /// Version 27 stores a feed provider's and a feed's intent (`feed_providers.preset_json` and
 /// `intent_json`, `feeds.intent_json`): their typed columns hold the effective definition,
 /// refreshed at each start (#70, decision record 0220).
+/// Version 28: instance backups and restart-based recovery replace the live config restore
+/// (decision record 0240), so `dataset` names the dataset the file holds, and `restore_holds`,
+/// `restore_pending` and `restore_applied` are gone.
 pub const CORE: Schema = Schema {
     name: "core.db",
-    version: 27,
+    version: 28,
     sql: CORE_SQL,
 };
 
@@ -136,7 +140,7 @@ pub fn check(opts: &DbOptions, s: &Schema) -> Result<(), ExitError> {
         return Err(ExitError::config(format!(
             "{} has schema version {found}; this picket-core ({}) reads version {} only and never \
              migrates a database. Run the release that wrote it, or make a new data directory with \
-             `picket-core init` and restore a configuration export into it",
+             `picket-core init`",
             opts.path.display(),
             picket_api::release_version(),
             s.version
@@ -149,20 +153,8 @@ pub fn check(opts: &DbOptions, s: &Schema) -> Result<(), ExitError> {
 /// or other-version `core.db` exits 78, as does an other-version `metrics.db`; a missing
 /// `metrics.db` is created empty.
 pub fn check_databases(data_dir: &Path) -> Result<(), ExitError> {
-    let core = DbOptions::core(data_dir);
+    check_core(data_dir)?;
     let metrics = DbOptions::metrics(data_dir);
-    if !core
-        .path
-        .try_exists()
-        .map_err(|e| ExitError::config(format!("cannot check {}: {e}", core.path.display())))?
-    {
-        return Err(ExitError::config(format!(
-            "{} is missing in {}; restore it from a backup (the marker says an instance lives here)",
-            core.path.display(),
-            data_dir.display()
-        )));
-    }
-    check(&core, &CORE)?;
     if !metrics
         .path
         .try_exists()
@@ -174,6 +166,23 @@ pub fn check_databases(data_dir: &Path) -> Result<(), ExitError> {
             .map_err(|e| ExitError::config(format!("cannot create {}: {e:#}", metrics.path.display())))?;
     }
     check(&metrics, &METRICS)
+}
+
+/// `core.db` alone, as [`check_databases`] checks it: what an instance backup holds.
+pub fn check_core(data_dir: &Path) -> Result<(), ExitError> {
+    let core = DbOptions::core(data_dir);
+    if !core
+        .path
+        .try_exists()
+        .map_err(|e| ExitError::config(format!("cannot check {}: {e}", core.path.display())))?
+    {
+        return Err(ExitError::config(format!(
+            "{} is missing in {}; restore it from a backup (the marker says an instance lives here)",
+            core.path.display(),
+            data_dir.display()
+        )));
+    }
+    check(&core, &CORE)
 }
 
 /// `core.db`'s tables and indexes.
@@ -1107,7 +1116,7 @@ CREATE TABLE lookup_verdicts (
 ) STRICT, WITHOUT ROWID;
 
 -- id: AUTOINCREMENT, never reused, so a Block check that began before its Block was deleted (a
--- flush, a restore) can never mark or alert for another one that took its id.
+-- flush) can never mark or alert for another one that took its id.
 CREATE TABLE lookup_blocks (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     provider_id TEXT NOT NULL,
@@ -1678,31 +1687,13 @@ CREATE TABLE verdict_set_blobs (
 ) STRICT, WITHOUT ROWID;
 CREATE INDEX verdict_set_blobs_blob ON verdict_set_blobs(blake3);
 
--- The config restore (core.md §2): the bundle heads each edge ran when it happened, which core
--- keeps naming (and keeps the files of) until the bundle's enabled downloaded member feeds have
--- applied runs or failed their first checks; and a marker that the log partitions and metrics.db
--- still need emptying (finished at the next start if core stopped first).
-CREATE TABLE restore_holds (
-    edge_id TEXT NOT NULL,
-    bundle_id TEXT NOT NULL,
-    head_id TEXT NOT NULL,
-    restored_at TEXT NOT NULL,
-    PRIMARY KEY (edge_id, bundle_id)
-) STRICT, WITHOUT ROWID;
-CREATE TABLE restore_pending (
-    at TEXT NOT NULL
-) STRICT;
--- Manual feeds whose applied blob a restore applies before their saved file runs (core.md §2):
--- written in the restore's transaction, so a stop before that run finishes it at the next start;
--- done once a run of that blob is stored. attempts and next_at pace and bound the retries of a
--- run the heavy queue refused.
-CREATE TABLE restore_applied (
-    feed_id TEXT PRIMARY KEY,
-    blob TEXT NOT NULL,
-    version TEXT NOT NULL,
-    updated_at TEXT NOT NULL,
-    attempts INTEGER NOT NULL DEFAULT 0,
-    next_at TEXT
+-- The dataset this file holds (decision record 0240): one row, made at the first start and
+-- replaced by each instance recovery, so a UI tab that read another dataset can tell (GET
+-- identity) and its changes are refused (409 dataset_replaced).
+CREATE TABLE dataset (
+    id TEXT NOT NULL,
+    since TEXT NOT NULL,
+    source TEXT NOT NULL
 ) STRICT;
 
 -- DNSSEC admission (core.md §8): the q records admitted whose analysis hasn't marked them done
@@ -1855,6 +1846,7 @@ mod tests {
         "config_changes",
         "crosscheck_queue",
         "crosscheck_seen",
+        "dataset",
         "dnssec_admitted",
         "dnssec_queue",
         "dnssec_results",
@@ -1912,9 +1904,6 @@ mod tests {
         "profiles",
         "proxies",
         "rate_limit_pauses",
-        "restore_applied",
-        "restore_holds",
-        "restore_pending",
         "retro_progress",
         "retro_runs",
         "retro_values",

@@ -2,8 +2,8 @@
 //! `staging/`, so that what a build keeps while it runs (its changed keys, its ops or a fresh
 //! build's staged keys, the head keys of the shards it rebuilds, its IP rules and new runs, a
 //! re-rank's order) never grows `core.db`. Nothing in it is durable: it is opened with neither a
-//! journal nor syncs, removed when the build ends (committed, failed, cancelled, ended by a
-//! restore, or its bundle retired), and every one left by a stop is removed at start. Each build
+//! journal nor syncs, removed when the build ends (committed, failed, cancelled, or its
+//! bundle retired), and every one left by a stop is removed at start. Each build
 //! has a file of its own, named once per process: two builds of different bundles never share
 //! one.
 

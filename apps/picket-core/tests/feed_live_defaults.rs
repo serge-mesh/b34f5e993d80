@@ -277,66 +277,6 @@ async fn a_release_update_reaches_inherited_values_with_an_edits_effects() {
     assert_eq!(v["effective"]["config"]["url"], "https://iplists.firehol.org/files/firehol_level1.netset", "{v}");
 }
 
-/// The config export keeps each provider's and feed's intent beside its effective definition; a
-/// restore stores the intents, so they keep inheriting.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn export_and_restore_keep_the_intent() {
-    let c = common::start_core(Some(json!({"web": {"tls": "off"}}))).await;
-    ok(&c, Method::POST, "/feed-presets/firehol-level1", json!({})).await;
-    ok(&c, Method::POST, "/feeds", json!({"id": "m", "name": "Mine", "format": "adblock", "update_gates": {"max_change_ratio": 0.2}})).await;
-    let r = ui(&c, Method::GET, "/config/export").send().await.unwrap();
-    assert_eq!(r.status(), StatusCode::OK);
-    let doc: Value = r.json().await.unwrap();
-    let cfg = &doc["configuration"];
-    assert_eq!(cfg["feed_provider_intents"]["firehol"], json!({}), "{cfg}");
-    assert_eq!(cfg["feed_intents"]["m"], json!({"update_gates": {"max_change_ratio": 0.2}}), "{cfg}");
-    let full = cfg["feeds"].as_array().unwrap().iter().find(|f| f["id"] == "m").unwrap();
-    assert_eq!(full["update_gates"]["reject_drop_ratio"], 0.99, "the effective definition too");
-    let r = ui(&c, Method::PUT, "/config/export").json(&doc).send().await.unwrap();
-    assert!(r.status().is_success(), "{}", r.text().await.unwrap());
-    let (_, v) = get(&c, "/feeds/m/resolved").await;
-    assert_eq!(v["stored"]["update_gates"], json!({"max_change_ratio": 0.2}), "{v}");
-    assert_eq!(v["provenance"]["update_gates.reject_drop_ratio"]["source"], "default");
-    let (_, v) = get(&c, "/feed-providers/firehol/resolved").await;
-    assert_eq!(v["provenance"]["config.url"]["source"], "preset", "{v}");
-    // A preset this release doesn't ship is refused as a save refuses it, saying how to restore
-    // the provider anyway: without the reference and its intent, its exported definition is
-    // restored as set here.
-    let providers = |d: &mut Value| -> Vec<Value> { d["configuration"]["feed_providers"].as_array().unwrap().clone() };
-    let mut gone = doc.clone();
-    let mut list = providers(&mut gone);
-    for p in &mut list {
-        if p["id"] == "firehol" {
-            p["preset"] = json!({"id": "retired-preset"});
-        }
-    }
-    gone["configuration"]["feed_providers"] = Value::Array(list.clone());
-    let r = ui(&c, Method::PUT, "/config/export").json(&gone).send().await.unwrap();
-    assert!(r.status().is_client_error(), "{}", r.status());
-    assert!(r.text().await.unwrap().contains("feed_provider_intents"));
-    for p in &mut list {
-        if p["id"] == "firehol" {
-            p.as_object_mut().unwrap().remove("preset");
-        }
-    }
-    gone["configuration"]["feed_providers"] = Value::Array(list);
-    gone["configuration"]["feed_provider_intents"].as_object_mut().unwrap().remove("firehol");
-    let r = ui(&c, Method::PUT, "/config/export").json(&gone).send().await.unwrap();
-    assert!(r.status().is_success(), "{}", r.text().await.unwrap());
-    let (_, v) = get(&c, "/feed-providers/firehol/resolved").await;
-    assert_eq!(v["provenance"]["config.url"]["source"], "override", "{v}");
-    assert_eq!(v["effective"]["config"]["url"], "https://iplists.firehol.org/files/firehol_level1.netset");
-    // An intent a save would refuse is refused before anything is replaced.
-    let r = ui(&c, Method::PUT, "/config/export").json(&doc).send().await.unwrap();
-    assert!(r.status().is_success(), "{}", r.text().await.unwrap());
-    let mut bad = doc;
-    bad["configuration"]["feed_intents"]["m"] = json!({"update_gates": {"max_change_ratio": "much"}});
-    let r = ui(&c, Method::PUT, "/config/export").json(&bad).send().await.unwrap();
-    assert!(r.status().is_client_error(), "{}", r.status());
-    let (_, v) = get(&c, "/feeds/m/resolved").await;
-    assert_eq!(v["stored"]["update_gates"], json!({"max_change_ratio": 0.2}), "unchanged");
-}
-
 /// At start, an inherited change of a provider's source stops a waiting preset install as an edit
 /// does, takes the old source's `! Expires:` floor and last check out of its way, and creates no
 /// feed; a stored intent this release can't take keeps the provider's last definition instead of
@@ -386,8 +326,8 @@ async fn a_start_time_source_change_has_an_edits_effects_and_bad_intents_keep_th
 }
 
 /// Credentials set on a provider never follow its preset to another host unasked: a start keeps
-/// its last source, a save that changes nothing of its source keeps it too, a restore of a
-/// document that ran on it keeps it, and a save that sets its source takes the new host.
+/// its last source, a save that changes nothing of its source keeps it too, and a save that sets
+/// its source takes the new host.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn credentials_never_follow_a_preset_to_another_host_unasked() {
     let c = common::start_core(Some(json!({"web": {"tls": "off"}}))).await;
@@ -407,12 +347,6 @@ async fn credentials_never_follow_a_preset_to_another_host_unasked() {
     let (_, v) = get(&c, "/feed-providers/firehol/resolved").await;
     assert_eq!(v["effective"]["config"]["url"], OLD, "the view shows what runs: {v}");
     assert!(v["preset_problem"].as_str().is_some_and(|w| w.contains("another host")), "{v}");
-    // An export taken now carries the old source; a restore keeps it.
-    let doc: Value = ui(&c, Method::GET, "/config/export").send().await.unwrap().json().await.unwrap();
-    let r = ui(&c, Method::PUT, "/config/export").json(&doc).send().await.unwrap();
-    assert!(r.status().is_success(), "{}", r.text().await.unwrap());
-    let (_, p) = get(&c, "/feed-providers/firehol").await;
-    assert_eq!(p["config"]["url"], OLD, "kept by a restore: {p}");
     // A save that changes nothing of the source (a rename) keeps it.
     let mut renamed = intent.clone();
     renamed["name"] = json!("FireHOL");
@@ -445,49 +379,4 @@ async fn credentials_never_follow_a_preset_to_another_host_unasked() {
     ok(&c, Method::PUT, "/feed-providers/firehol", approved).await;
     let (_, p) = get(&c, "/feed-providers/firehol").await;
     assert_eq!(p["config"]["url"], NEW, "{p}");
-}
-
-/// A restore whose document ran a provider on another source than this release's preset gives
-/// it starts that provider's feeds on new model epochs, as an edit that points it elsewhere does:
-/// nothing the document kept of the old source is taken for the new one's history.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_restore_onto_a_moved_preset_source_starts_new_epochs() {
-    let c = common::start_core(Some(json!({"web": {"tls": "off"}}))).await;
-    ok(&c, Method::POST, "/feed-presets/firehol-level1", json!({})).await;
-    let doc: Value = ui(&c, Method::GET, "/config/export").send().await.unwrap().json().await.unwrap();
-    const OLD: &str = "2020-01-01T00:00:00.000000Z";
-    let with_epoch = |mut d: Value, url: Option<&str>| {
-        for f in d["feed_state"]["feeds"].as_array_mut().unwrap() {
-            if f["feed"] == "firehol" {
-                f["epoch_at"] = json!(OLD);
-            }
-        }
-        if let Some(u) = url {
-            for p in d["configuration"]["feed_providers"].as_array_mut().unwrap() {
-                if p["id"] == "firehol" {
-                    p["config"]["url"] = json!(u);
-                }
-            }
-        }
-        d
-    };
-    let epoch = |c: &common::Core| {
-        let c = c.state.db.clone();
-        async move {
-            c.read(|db| Ok::<_, anyhow::Error>(db.query_row("SELECT epoch_at FROM feed_state WHERE feed_id = 'firehol'", [], |r| r.get::<_, Option<String>>(0))?))
-                .await
-                .unwrap()
-        }
-    };
-    // The document's source is this release's: its history is the provider's.
-    let r = ui(&c, Method::PUT, "/config/export").json(&with_epoch(doc.clone(), None)).send().await.unwrap();
-    assert!(r.status().is_success(), "{}", r.text().await.unwrap());
-    assert_eq!(epoch(&c).await.as_deref(), Some(OLD));
-    // The document ran it on another source (an earlier release's preset): a new epoch.
-    let moved = with_epoch(doc, Some("https://old-lists.example/files/level1.netset"));
-    let r = ui(&c, Method::PUT, "/config/export").json(&moved).send().await.unwrap();
-    assert!(r.status().is_success(), "{}", r.text().await.unwrap());
-    let (_, p) = get(&c, "/feed-providers/firehol").await;
-    assert_eq!(p["config"]["url"], "https://iplists.firehol.org/files/firehol_level1.netset", "{p}");
-    assert_ne!(epoch(&c).await.as_deref(), Some(OLD));
 }

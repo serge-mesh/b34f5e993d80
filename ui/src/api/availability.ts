@@ -10,8 +10,8 @@
  * Endpoints (paths after /api/ui/v1, `{x}` = one segment), with the spec name where api.md §7 gives
  * one. Core 826b4d6 serves every endpoint the UI's screens use (wave 5 added logs, logs/{id}, top,
  * devices, query-summary, trial-results, alerts/{id}/evidence, lookup-modules and their presets,
- * lookup-providers/{id}/flush|test|status, temp-allows, dnssec/queue|results, extension and
- * config/export), so none is listed.
+ * lookup-providers/{id}/flush|test|status, temp-allows, dnssec/queue|results and extension), so
+ * none is listed.
  */
 export const NOT_BUILT_ENDPOINTS: { path: string; spec: string }[] = [];
 

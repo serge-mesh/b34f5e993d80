@@ -2472,6 +2472,7 @@
   "next_cursor": null
  },
  "/identity": {
+  "dataset": "d-0000000000000001",
   "fingerprint": "SHA256:pkPxy81t28AJItfPCK+UKSmlBhqHAqb9NNFsN6vJTu4",
   "instance_id": "ae2acedc72d5fa31ce5f5bae0aef5901",
   "lanca_download": "/lanca/ca.crt",
@@ -2482,6 +2483,12 @@
   "plain_http": false,
   "ui_embedded": true,
   "version": "0.1.0"
+ },
+ "/instance/recovery": {
+  "current": null,
+  "dataset": "d-0000000000000001",
+  "recent": [],
+  "restarting": false
  },
  "/jobs": {
   "heavy_completed": 27,

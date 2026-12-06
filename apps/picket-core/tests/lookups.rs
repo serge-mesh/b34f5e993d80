@@ -2443,26 +2443,6 @@ async fn held_lookup_at(
     (s, entered, release)
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn restoring_supersedes_pending_lookup_and_scan_observers() {
-    let (s, entered, release) = held_lookup(false).await;
-    let receipt = s.observe(s.query("restore.example")).await.pop().unwrap();
-    entered.notified().await;
-    let hour = s.c.state.clock.now();
-    let mut record = std::pin::pin!(picket_core::logs::analysis::wait_for_record(&s.c.state, hour, i64::MAX));
-    let mut run = std::pin::pin!(picket_core::logs::retro::wait_for_run(&s.c.state, hour, i64::MAX));
-    assert!(futures_util::poll!(&mut record).is_pending());
-    assert!(futures_util::poll!(&mut run).is_pending());
-    crate::edge_protocol::restore_same(&s.c).await;
-    release.notify_one();
-    assert_eq!(receipt.wait().await.unwrap(), picket_core::queues::Completion::Superseded);
-    for result in [record.await, run.await] {
-        assert!(result.unwrap_err().to_string().contains("superseded"));
-    }
-    s.c.state.lookups.wait_released("q9", "restore.example").await;
-    assert_eq!(q::<i64>(&s.c, "SELECT count(*) FROM lookup_verdicts").await, 0);
-}
-
 /// A provider at its in-flight limit holds its rows back without polling: the dispatcher looks
 /// again only after `CAPACITY_RECHECK`, and the queue's own call wakes it sooner by releasing its
 /// claim. On the manual clock that timer never fires, so the second call can only follow the
@@ -3691,104 +3671,6 @@ async fn self_tests_wait_for_a_synchronised_clock() {
     .await;
 }
 
-/// W1 — core.md §2 Export and restore, §7 `category_answered`; README §2 Restarts: a Block check
-/// takes the restore generation in the transaction that claims its Blocks. A restore that commits
-/// just before the claim, followed by a new Block, never leaves that Block claimed by a check
-/// whose commit the restore ends: it is checked, not stranded until a restart.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_restore_just_before_a_block_claim_strands_no_block() {
-    let s = Setup::new(
-        http_json(json!({})),
-        json!({"id": "kids", "name": "Kids"}),
-        by_name(),
-    )
-    .await;
-    let (status, doc) = common::bundles::get(&s.c, "/config/export").await;
-    assert_eq!(status, 200);
-    let path = s.c.dir.path().join("restore.json");
-    std::fs::write(&path, serde_json::to_vec(&doc).unwrap()).unwrap();
-    // No background worker from here on: the test runs the Block checker's passes.
-    s.c.stop.cancel();
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    // The writer is held, so the restore, a new Block and the check's claim queue on it in
-    // that order.
-    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
-    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
-    let st = s.c.state.clone();
-    let blocker = tokio::spawn(async move {
-        st.db
-            .write(move |_| {
-                entered_tx.send(()).unwrap();
-                release_rx.recv().unwrap();
-                Ok::<_, anyhow::Error>(())
-            })
-            .await
-            .unwrap();
-    });
-    entered_rx.await.unwrap();
-    let queued = s.c.state.db.pending_writes();
-    let st = s.c.state.clone();
-    let restore = tokio::spawn(async move {
-        picket_core::config::export::restore_file(&st, &path, None)
-            .await
-            .unwrap();
-    });
-    wait_for("the restore on the writer's queue", 10, || async {
-        s.c.state.db.pending_writes() > queued
-    })
-    .await;
-    let queued = s.c.state.db.pending_writes();
-    let st = s.c.state.clone();
-    let insert = tokio::spawn(async move {
-        st.db
-            .write(move |db| {
-                db.execute(
-                    "INSERT INTO lookup_blocks(provider_id, name, obtained_at, source, generation)
-                     SELECT 'q9', 'bad.restored.example', ?1, 'core', cache_generation
-                     FROM lookup_providers WHERE id = 'q9'",
-                    [now_ts()],
-                )?;
-                Ok::<_, anyhow::Error>(())
-            })
-            .await
-            .unwrap();
-    });
-    wait_for("the new Block on the writer's queue", 10, || async {
-        s.c.state.db.pending_writes() > queued
-    })
-    .await;
-    let queued = s.c.state.db.pending_writes();
-    let st = s.c.state.clone();
-    let pass = tokio::spawn(async move { picket_core::lookups::answered::pass(&st).await.unwrap() });
-    wait_for("the claim on the writer's queue", 10, || async {
-        s.c.state.db.pending_writes() > queued
-    })
-    .await;
-    release_tx.send(()).unwrap();
-    blocker.await.unwrap();
-    restore.await.unwrap();
-    insert.await.unwrap();
-    pass.await.unwrap();
-    assert_eq!(s.c.state.restore.generation(), 1, "the restore committed");
-    let current = "SELECT count(*) FROM lookup_blocks b JOIN lookup_providers p
-                   ON b.provider_id = p.id AND b.generation = p.cache_generation";
-    assert_eq!(
-        q::<i64>(&s.c, current).await,
-        1,
-        "the new Block is of the restored state"
-    );
-    picket_core::lookups::answered::pass(&s.c.state).await.unwrap();
-    assert_eq!(
-        q::<i64>(
-            &s.c,
-            "SELECT count(*) FROM lookup_blocks WHERE answers_checked = 2"
-        )
-        .await,
-        1,
-        "the Block was checked, not left claimed"
-    );
-}
-
 /// W2 — README §2 Clocks; core.md §7 Execution: a call that fails after the clock lost its
 /// synchronisation (and jumped four days ahead) writes no retry time from that clock; once the
 /// clock is corrected the item is due again at once, not parked for four days.
@@ -4177,40 +4059,6 @@ async fn a_running_scan_keeps_the_counted_answers_it_holds() {
         300,
         "the scan's answers were counted before it read them"
     );
-}
-
-/// #71 (review of #89): a config restore overtaking a batch between its events and its lookups
-/// leaves the lookup step committing nothing (no queued call, no verdict) and the batch is
-/// retried; the retry goes through.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_restore_before_the_lookup_step_commits_no_lookup() {
-    use picket_core::logs::ingest::IngestPoint;
-    let s = Setup::new(
-        http_json(json!({})),
-        json!({"id": "kids", "name": "Kids", "lookup_providers": [{"provider": "q9", "timing": "after_answer"}]}),
-        by_name(),
-    )
-    .await;
-    let lines = vec![s.query("bad.restore.example")];
-    let r = crate::edge_protocol::store_across_a_restore(&s.c, &s.edge, &lines, IngestPoint::AfterEvents).await;
-    assert!(crate::edge_protocol::is_retryable(&r), "{r:?}");
-    let touched = "SELECT (SELECT count(*) FROM lookup_queue) + (SELECT count(*) FROM lookup_verdicts \
-                   WHERE name = 'bad.restore.example')";
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    assert_eq!(q::<i64>(&s.c, touched).await, 0, "nothing of the batch's lookups committed");
-    wait_for("the lookups runtime to see the restored config", 10, || async {
-        s.c.state.lookups.model().lookup_providers.contains_key("q9")
-    })
-    .await;
-    let r = s
-        .c
-        .state
-        .logs
-        .store_batch(&s.c.state, &s.edge.id, &s.edge.fingerprint, crate::edge_protocol::batch_of(&lines))
-        .await
-        .unwrap();
-    assert_eq!(r.stored, 1, "{r:?}");
-    wait_for("the retry's lookup", 20, || async { q::<i64>(&s.c, touched).await > 0 }).await;
 }
 
 async fn seed_lookup_share(s: &Setup) {

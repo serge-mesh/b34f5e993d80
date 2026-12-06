@@ -12,7 +12,7 @@
 //!   [`SKIP_FAILED`] while another hasn't failed; with every member failed, the group's order
 //!   applies again. Failures are kept by member as it is reached (its upstream id and its server:
 //!   address, TLS name, path and trust), so one the audit found down is passed over by the
-//!   cross-check too, and an edit of a member's endpoint or trust asks it again at once; a restore
+//!   cross-check too, and an edit of a member's endpoint or trust asks it again at once. A reset
 //!   forgets them all ([`GroupClient::reset`]), and what a request sent before it learnt is
 //!   ignored ([`GroupClient::asking`]).
 //! - **Two kinds of failure** ([`Failure`]): a member that couldn't be reached (a connect or TLS
@@ -190,8 +190,7 @@ impl GroupClient {
         }
     }
 
-    /// Forgets every failure, and what requests sent before now will learn (a restore, on the
-    /// writer right after its commit).
+    /// Forgets every failure, and what requests sent before now will learn.
     pub fn reset(&self) {
         let mut failed = self
             .failed
@@ -287,7 +286,7 @@ pub(crate) mod tests {
         assert!(c.pick(&empty, 0, |_| true).is_none());
         assert!(c.all_unreachable(&empty));
         // A member's failure is its endpoint's: an edit of its address asks it again at once, and
-        // a restore forgets every failure.
+        // a reset forgets every failure.
         c.failed(c.asking(), &group.members[0], Failure::Unreachable);
         let mut moved = group.members[0].clone();
         moved.server.ip = "192.0.2.9".parse().unwrap();

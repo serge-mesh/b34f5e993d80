@@ -1,5 +1,6 @@
 import createClient, { type Middleware } from "openapi-fetch";
 import type { paths } from "./schema";
+import { currentPageDataset } from "./dataset";
 import { ApiError, networkError, toApiError } from "./errors";
 
 export const API_BASE = "/api/ui/v1";
@@ -24,6 +25,8 @@ export function protectRequest(request: Request): Request {
   if (request.method !== "DELETE" && request.body === null) {
     const headers = new Headers(request.headers);
     headers.set("X-Picket-UI", "1");
+    const dataset = currentPageDataset();
+    if (dataset !== null) headers.set("X-Picket-Dataset", dataset);
     headers.set("Content-Type", "application/json");
     return new Request(request.url, {
       method: request.method,
@@ -34,6 +37,8 @@ export function protectRequest(request: Request): Request {
     });
   }
   request.headers.set("X-Picket-UI", "1");
+  const dataset = currentPageDataset();
+  if (dataset !== null) request.headers.set("X-Picket-Dataset", dataset);
   if (!request.headers.has("Content-Type")) request.headers.set("Content-Type", "application/json");
   return request;
 }
@@ -121,8 +126,10 @@ async function readBody(r: Response): Promise<unknown> {
   const type = r.headers.get("content-type") ?? "";
   if (r.status === 204) return undefined;
   if (type.includes("json")) {
+    // A body that never arrived whole throws (a lost answer); one that isn't JSON reads as null.
+    const text = await r.text();
     try {
-      return await r.json();
+      return JSON.parse(text) as unknown;
     } catch {
       return null;
     }
@@ -158,7 +165,13 @@ export async function request<T = unknown>(method: string, path: string, opts: R
     throw toApiError(r, body, path.split("?")[0]);
   }
   if (opts.raw) return r as unknown as T;
-  return (await readBody(r)) as T;
+  // An answer whose body never arrived whole is a lost answer, as a fetch that failed is: what
+  // core did is unknown.
+  try {
+    return (await readBody(r)) as T;
+  } catch (e) {
+    throw networkError(e);
+  }
 }
 
 export interface DownloadOptions {
@@ -188,7 +201,7 @@ const cancelled = () => new DOMException("The download was cancelled.", "AbortEr
 /**
  * A response body as one Blob, read as it arrives so the page can show progress and stop it: a
  * cancel (`signal`) cancels the body, which closes the connection, so core ends its side (a
- * config export frees core's one export slot when its stream ends, config/export.rs).
+ * backup frees core's one backup slot when its stream ends, recovery/api.rs).
  */
 async function readBlob(r: Response, { signal, onProgress }: DownloadOptions): Promise<Blob> {
   const type = r.headers.get("content-type") ?? "";

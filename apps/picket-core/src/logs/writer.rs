@@ -130,27 +130,14 @@ pub enum StoreError {
     /// Not the records' fault (disk full, I/O, …): the batch is retried by the edge.
     #[error("log storage unavailable: {0}")]
     System(String),
-    /// The job's refusal flag was set when the writer came to it ([`LogWriter::write_unless`]):
-    /// nothing was stored; the edge retries the batch.
-    #[error("a config restore is emptying the logs; retry later")]
-    Refused,
 }
 
 /// Work on one existing partition, run on the writer thread ([`LogWriter::with_partition`]):
 /// `None` when the partition doesn't exist (retention deleted it, or nothing was stored there).
 type PartitionFn = Box<dyn FnOnce(Option<&mut Partition>) + Send>;
 
-/// A check that, true when the writer comes to a store job, refuses it
-/// ([`LogWriter::write_unless`]).
-pub type Refuse = Arc<dyn Fn() -> bool + Send + Sync>;
-type Refusal = Option<Refuse>;
-
 enum Job {
-    Store(
-        StoreJob,
-        Refusal,
-        oneshot::Sender<Result<StoreOutcome, StoreError>>,
-    ),
+    Store(StoreJob, oneshot::Sender<Result<StoreOutcome, StoreError>>),
     Delete(Timestamp, oneshot::Sender<anyhow::Result<()>>),
     Exec(Timestamp, PartitionFn),
     Delivery(Timestamp, PartitionFn),
@@ -215,14 +202,7 @@ impl LogWriter {
                         continue;
                     }
                     match job {
-                        Job::Store(_, Some(refuse), reply) if refuse() => {
-                            #[expect(
-                                clippy::let_underscore_must_use,
-                                reason = "best-effort channel send; receiver may have dropped"
-                            )]
-                            let _ = reply.send(Err(StoreError::Refused));
-                        }
-                        Job::Store(j, _, reply) => {
+                        Job::Store(j, reply) => {
                             let r =
                                 std::panic::catch_unwind(AssertUnwindSafe(|| store_job(&s2, &mut open, j)))
                                     .unwrap_or_else(|_| {
@@ -267,24 +247,9 @@ impl LogWriter {
 
     /// Stores one partition's share of a batch; returns once it is durable.
     pub async fn write(&self, job: StoreJob) -> Result<StoreOutcome, StoreError> {
-        self.send_store(job, None).await
-    }
-
-    /// [`LogWriter::write`], unless `refuse` is true when the writer thread comes to the job:
-    /// then nothing is stored ([`StoreError::Refused`]). It runs on the thread that also runs
-    /// [`LogWriter::delete`], so the check is ordered with partition deletions: a config
-    /// restore's `logs_pending` flag (core.md §2), set before it empties the partitions and
-    /// cleared after, and the restore generation a batch started under
-    /// ([`crate::logs::ingest`]) keep every write that reaches the writer after the restore
-    /// committed out of the partitions.
-    pub async fn write_unless(&self, job: StoreJob, refuse: Refuse) -> Result<StoreOutcome, StoreError> {
-        self.send_store(job, Some(refuse)).await
-    }
-
-    async fn send_store(&self, job: StoreJob, refuse: Refusal) -> Result<StoreOutcome, StoreError> {
         let (tx, rx) = oneshot::channel();
         self.tx
-            .send(Job::Store(job, refuse, tx))
+            .send(Job::Store(job, tx))
             .await
             .map_err(|_| StoreError::System("the log writer stopped".into()))?;
         rx.await

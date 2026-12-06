@@ -383,7 +383,7 @@ describe("the page", () => {
     await waitFor(() => expect(router.state.location.pathname).toBe("/edges"), T);
   });
 
-  it("links the Identity tab's LAN CA to it, and the restore says to change the zones there first", async () => {
+  it("links the Identity tab's LAN CA to it", async () => {
     mockApi();
     renderApp("/settings?tab=identity");
     // The sidebar has the page too: the link in the tab's text.

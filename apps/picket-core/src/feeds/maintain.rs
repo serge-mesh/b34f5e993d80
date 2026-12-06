@@ -71,17 +71,6 @@ impl Maintain {
         self.work.lock().ok().and_then(|mut w| w.take())
     }
 
-    /// Drops the work in progress (its stores are gone).
-    pub(crate) fn forget(&self) {
-        drop(self.take());
-        if let Ok(mut s) = self.scrub.lock() {
-            *s = None;
-        }
-        if let Ok(mut s) = self.key_scrub.lock() {
-            *s = None;
-        }
-    }
-
     /// Drops the work in progress on store `dir` (its rebuild starts).
     pub(crate) fn forget_dir(&self, dir: u64) {
         if let Ok(mut w) = self.work.lock()

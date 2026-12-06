@@ -203,7 +203,7 @@ describe("an alert raised from several edges' records", () => {
   const T = { timeout: 8000 };
   type Rec = Record<string, unknown>;
 
-  describe("P5: devices' MACs, alerts of several edges, lookup blocks, a restore's warnings", () => {
+  describe("alerts of several edges, and the kind filter", () => {
 
     it("an alert raised from several edges' records names none: 'several edges', and each copy its edge", async () => {
       const detail = W5["/alerts/{paged}"] as { alert: Alert };

@@ -74,7 +74,7 @@ export function useAlerts(filter: AlertFilter, opts: { enabled?: boolean } = {})
  * Core's catalogue of alert kinds (`GET alert-kinds`, one list): each kind's area, how its alerts
  * resolve, whether it is raised from query records and whether it keeps evidence. It changes with
  * core's version, and its delays with the settings: read once, and again after a settings save,
- * a reconnect or a restore (which mark every read stale).
+ * a reconnect or an instance recovery (which mark every read stale).
  */
 export function useAlertKinds() {
   return useQuery({

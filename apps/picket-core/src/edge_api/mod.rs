@@ -241,7 +241,35 @@ pub fn router(state: SharedState) -> Router {
         .route("/objects/{*key}", any(objects::handle))
         .fallback(|| async { api::error(StatusCode::NOT_FOUND, "not_found", "no such edge API path") })
         .layer(axum::middleware::from_fn_with_state(state.clone(), still_pinned))
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            confirmed_install,
+        ))
         .with_state(state)
+}
+
+/// Nothing an edge sends is taken while the install this start runs is unconfirmed (decision
+/// record 0240): a rollback would lose it. The edge tries again; confirmation follows the
+/// listeners within moments.
+async fn confirmed_install(
+    axum::extract::State(state): axum::extract::State<SharedState>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    if !state.recovery.confirmed() {
+        let mut r = api::error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "starting",
+            "core is finishing an instance recovery; try again in a moment",
+        )
+        .into_response();
+        r.headers_mut().insert(
+            axum::http::header::RETRY_AFTER,
+            axum::http::HeaderValue::from_static("1"),
+        );
+        return r;
+    }
+    next.run(req).await
 }
 
 /// Refuses a request whose key is no longer registered for its edge (a key replaced or an edge

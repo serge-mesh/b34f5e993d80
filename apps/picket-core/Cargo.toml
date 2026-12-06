@@ -87,6 +87,9 @@ argon2.workspace = true
 chacha20poly1305.workspace = true
 minisign-verify.workspace = true
 flate2.workspace = true
+# Instance backups (decision record 0240): tar.zst, pure Rust.
+ruzstd.workspace = true
+tar.workspace = true
 # download modules (providers.md §2–§3): HTTPS client with gzip/brotli, the trait, git blob
 # hashes, URLs, core's own resolver (`resolver`, core.md §11)
 reqwest.workspace = true

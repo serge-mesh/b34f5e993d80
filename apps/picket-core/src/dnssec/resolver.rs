@@ -114,9 +114,8 @@ impl ChainResolver for GroupResolver {
             ));
         };
         let gc = &state.dnssec.group;
-        // What this query's requests teach is noted against the client as it is now: a restore
-        // that resets it meanwhile ignores it, and stops the query moving on to further members
-        // of a group it may have replaced.
+        // What this query's requests teach is noted against the client as it is now: a reset
+        // meanwhile ignores it, and stops the query moving on to further members.
         let asking = gc.asking();
         let Some(client) = gc.client() else {
             return Err(ResolveError::Unreachable(
@@ -155,9 +154,7 @@ impl ChainResolver for GroupResolver {
             if i > 0 {
                 charge.another().await;
                 if gc.asking() != asking {
-                    return Err(ResolveError::Unreachable(
-                        "a configuration restore reset the audit's client".into(),
-                    ));
+                    return Err(ResolveError::Unreachable("the audit's client was reset".into()));
                 }
             }
             let at = format!("{} ({}:{})", m.upstream, m.server.ip, m.server.port);

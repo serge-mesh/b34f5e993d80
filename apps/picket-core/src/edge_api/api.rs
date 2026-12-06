@@ -88,21 +88,6 @@ pub async fn logs(
         }
         Ok(Ok(b)) => b,
     };
-    // A config restore is emptying the log partitions of pre-restore records (core.md §2): a
-    // batch stored now would go with them after its ack, so it waits in the edge's spool and
-    // comes again once they are gone. This early answer saves decoding it; the check that
-    // counts is the log writer's, ordered with the deletions (a batch past this point when the
-    // restore commits is refused there: `LogWriter::write_unless`).
-    if state.restore.logs_pending() {
-        let mut r = error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "unavailable",
-            "a config restore is emptying the logs; retry later",
-        );
-        r.headers_mut()
-            .insert(header::RETRY_AFTER, HeaderValue::from_static("5"));
-        return r;
-    }
     match state
         .logs
         .ingest(&state, slot, &peer.edge_id, &peer.fingerprint, bytes, gzip)

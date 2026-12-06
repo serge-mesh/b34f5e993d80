@@ -8,6 +8,7 @@ export const qk = {
   config: (kind: EntityKind) => ["config", kind] as const,
   entity: (kind: EntityKind, id: string) => ["config", kind, "item", id] as const,
   identity: ["identity"] as const,
+  recovery: ["instance-recovery"] as const,
   session: ["session"] as const,
   settings: ["settings"] as const,
   issues: ["config", "issues"] as const,

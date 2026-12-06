@@ -162,12 +162,10 @@ fn count_rules(m: &Model, o: &mut Out) {
     }
 }
 
-/// The largest configuration (settings, entities and secret names, as JSON) a save leaves: three
-/// quarters of the cap the config restore reads the export's configuration part with
-/// ([`crate::config::export::stream::CONFIGURATION_CAP`]), the rest room for what the export
-/// writes differently (stored settings rows, masked credentials), so every configuration this
-/// accepts exports and restores (core.md §2; README §2 Bounded).
-pub const MAX_CONFIG_BYTES: u64 = crate::config::export::stream::CONFIGURATION_CAP / 4 * 3;
+/// The largest configuration (settings, entities and secret names, as JSON) a save leaves
+/// (README §2 Bounded): 12 MiB, a policy choice that keeps every configuration small next to the
+/// feeds and history core stores, and within what an edge config is rendered from.
+pub const MAX_CONFIG_BYTES: u64 = 12 * 1024 * 1024;
 
 /// A configuration past [`MAX_CONFIG_BYTES`].
 fn size_rules(m: &Model, o: &mut Out) {
@@ -248,7 +246,7 @@ fn size_rules(m: &Model, o: &mut Out) {
                 None,
                 "too_large",
                 format!(
-                    "the configuration is larger than {} MiB as JSON, the most an export can hold for a restore: remove clients, tags or other entities",
+                    "the configuration is larger than {} MiB as JSON, the most core keeps: remove clients, tags or other entities",
                     MAX_CONFIG_BYTES / (1024 * 1024)
                 ),
             );

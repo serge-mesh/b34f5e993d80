@@ -15,7 +15,7 @@
 //!   and counts each new row against both caps as it writes it ([`Room`]), so a batch that starts
 //!   one row short of a cap adds one row, not a batch's worth. The room comes from approximate
 //!   depths: counted from the table at start, every 30 s and after every reload of the
-//!   configuration (a provider's deletion or a restore empties rows without moving them), and
+//!   configuration (a provider's deletion empties rows without moving them), and
 //!   moved by each commit that adds or removes a row, right after it commits. A count that such a
 //!   commit overtook is not applied (`QueueState::depths`), so the depths never miss a row a
 //!   commit added; it is read again at once, a few times, so a busy queue still gets counted.
@@ -249,11 +249,6 @@ impl Default for QueueState {
 }
 
 impl QueueState {
-    pub(crate) fn restored(&self) {
-        self.receipts.restored();
-        self.claims.wake.notify_one();
-    }
-
     /// The room left now (call it on the writer, so no other admission commits meanwhile).
     pub fn room(&self) -> Room {
         let rows = self.depths.lock().map(|d| d.rows.clone()).unwrap_or_default();
@@ -876,22 +871,16 @@ struct Snapshot {
     attempts: i64,
     generation: String,
     claimed_at: String,
-    restore_generation: u64,
 }
 
 async fn snapshot(state: &AppState, provider: &str, name: &str) -> anyhow::Result<Option<Snapshot>> {
     let (p, n) = (provider.to_owned(), name.to_owned());
-    let restore = state.restore.clone();
-    let restore_generation = restore.generation();
     let lookups = state.lookups.clone();
     state
         .db
         .write(move |c| {
             let tx = c.transaction()?;
-            if !restore.is_current(restore_generation) {
-                return Ok(None);
-            }
-            let snapshot = claim_in(&tx, &p, &n, crate::util::ts(&lookups.now()), restore_generation)?;
+            let snapshot = claim_in(&tx, &p, &n, crate::util::ts(&lookups.now()))?;
             tx.commit()?;
             Ok(snapshot)
         })
@@ -903,7 +892,6 @@ fn claim_in(
     p: &str,
     n: &str,
     claimed_at: String,
-    restore_generation: u64,
 ) -> rusqlite::Result<Option<Snapshot>> {
     let Some((attempts, mut ctx)) = read_row(tx, p, n)? else {
         return Ok(None);
@@ -920,7 +908,6 @@ fn claim_in(
         attempts,
         generation: store::current_generation(tx, p)?.unwrap_or_default(),
         claimed_at,
-        restore_generation,
     }))
 }
 
@@ -988,7 +975,6 @@ impl AppliedClaim {
                 outcome.observed,
                 snapshot.attempts,
                 clock,
-                snapshot.restore_generation,
             )
         })
     }
@@ -1121,7 +1107,6 @@ async fn finish(
     snapshot: &Snapshot,
     o: Outcome,
 ) -> anyhow::Result<()> {
-    let restore = state.restore.clone();
     let dropped = matches!(o.completion, Some(Completion::Dropped(_)));
     let key = (provider.to_owned(), name.to_owned());
     let now = crate::util::ts(&state.lookups.now());
@@ -1132,9 +1117,6 @@ async fn finish(
         .db
         .write(move |c| {
             let tx = c.transaction()?;
-            if !restore.is_current(snapshot.restore_generation) {
-                return Ok(None);
-            }
             let mut applied = apply_in(&tx, &key.0, &key.1, &snapshot, &o, &now, &clock)?;
             let obsolete = lookups.queue.receipts.obsolete(&tx, Some(&key))?;
             tx.commit()?;
@@ -1333,15 +1315,10 @@ async fn process_snapshot(
                     today.clone(),
                     p.settings.recheck.max_per_day,
                 );
-                let restore = state.restore.clone();
-                let restore_generation = snapshot.restore_generation;
                 let ok = state
                     .db
                     .write(move |c| {
                         let tx = c.transaction()?;
-                        if !restore.is_current(restore_generation) {
-                            return Ok(false);
-                        }
                         let ok = reserve_recheck(&tx, &pid, max, &t2)?;
                         tx.commit()?;
                         Ok::<_, anyhow::Error>(ok)
@@ -1498,9 +1475,6 @@ async fn process_snapshot(
         .lookup_queued_for_generation(name, recheck, &snapshot.generation)
         .await;
     let observed = super::waterfall::Execution::from_result(started, &out);
-    if !state.restore.is_current(snapshot.restore_generation) {
-        return Ok(());
-    }
     let generation = out.generation.to_string();
     let now = state.lookups.now();
     // Read after the lookup: a deadline from a clock that lost its synchronisation during it is
@@ -1553,12 +1527,8 @@ async fn process_snapshot(
                 let lookups = state.lookups.clone();
                 let answered_at = call_start.clone();
                 let refund = reserved.clone();
-                let restore = state.restore.clone();
                 let write_answer = move |c: &mut rusqlite::Connection| {
                     let tx = c.transaction()?;
-                    if !restore.is_current(answer_claim.restore_generation) {
-                        return Ok(None);
-                    }
                     let pv = ProviderView {
                         id: &pid,
                         generation: &generation,
@@ -2153,7 +2123,6 @@ mod tests {
             attempts: 0,
             generation: "old".into(),
             claimed_at: now.clone(),
-            restore_generation: 0,
         };
         let clock = crate::clock::Clock::default();
         clock.pin(true);
@@ -2226,7 +2195,7 @@ mod tests {
                 .unwrap()
             };
             add(NeedKind::Retry, 0);
-            let snapshot = claim_in(&tx, "q9", "merge.example", crate::util::ts(&t(0)), 0)
+            let snapshot = claim_in(&tx, "q9", "merge.example", crate::util::ts(&t(0)))
                 .unwrap()
                 .unwrap();
             add(incoming, 15);
@@ -2339,7 +2308,6 @@ mod tests {
             attempts: 0,
             generation: generation.clone(),
             claimed_at: due.clone(),
-            restore_generation: 0,
         };
         let tx = db.transaction().unwrap();
         write_row(&tx, &key.0, &key.1, 0, &ctx, &due).unwrap();

@@ -9,11 +9,6 @@
 //! (`outbox_applied`), and only then are the rows deleted from `core.db`. A stop between the two
 //! commits leaves rows the next flush recognises as applied, so each increment counts once.
 //!
-//! - **Restores** (core.md §2: the old state until a restore completes, then only the new one): a
-//!   flush takes the restore generation ([`crate::config::export::RestoreGate`]) before it reads
-//!   the outbox and writes `metrics.db` only while it is current, inside that write; a restore
-//!   bumps it right after its commit (which empties the outbox) and before it empties
-//!   `metrics.db`, so increments read before a restore never land in the restored metrics.
 //! - **Bounded** (README §2): a row holds one batch's increments summed per series and
 //!   `metrics.db` bin; while `metrics.db` can't take them the outbox keeps at most
 //!   [`MAX_ROWS`] rows and [`MAX_BYTES`] bytes, none older than [`MAX_AGE_MS`]: past that the
@@ -165,8 +160,6 @@ fn bound_in(tx: &Transaction<'_>, now: Option<i64>) -> rusqlite::Result<()> {
 pub async fn flush(state: &AppState) -> anyhow::Result<usize> {
     let mut moved = 0usize;
     loop {
-        // Taken before the outbox is read: a restore after it makes this round write nothing.
-        let generation = state.restore.generation();
         let rows: Vec<(i64, String)> = state
             .db
             .read(|c| {
@@ -187,13 +180,9 @@ pub async fn flush(state: &AppState) -> anyhow::Result<usize> {
             .paused_at(crate::logs::analysis::FailPoint::OutboxAfterRead)
             .await;
         let cache = state.metrics.series.clone();
-        let gate = state.restore.clone();
         let applied = state
             .metrics_db
             .write(move |c| {
-                if !gate.is_current(generation) {
-                    return Ok(None);
-                }
                 let tx = c.transaction()?;
                 let done: i64 = tx.query_row(
                     "SELECT coalesce((SELECT last_id FROM outbox_applied WHERE source = ?1), 0)",
@@ -230,13 +219,9 @@ pub async fn flush(state: &AppState) -> anyhow::Result<usize> {
                 )?;
                 tx.commit()?;
                 cache.publish(pending);
-                Ok::<_, anyhow::Error>(Some(applied))
+                Ok::<_, anyhow::Error>(applied)
             })
             .await?;
-        // A restore came between: what was read is gone with the old state.
-        let Some(applied) = applied else {
-            return Ok(moved);
-        };
         // The export's totals (core.md §10) count what this process applied.
         for (name, l, v) in applied {
             state.metrics.counters.add(&name, l, v);
@@ -247,13 +232,10 @@ pub async fn flush(state: &AppState) -> anyhow::Result<usize> {
         {
             anyhow::bail!("stopped between the metrics and the outbox (test)");
         }
-        let gate = state.restore.clone();
         state
             .db
             .write(move |c| {
-                if gate.is_current(generation) {
-                    c.execute("DELETE FROM metric_outbox WHERE id <= ?1", [last])?;
-                }
+                c.execute("DELETE FROM metric_outbox WHERE id <= ?1", [last])?;
                 Ok::<_, anyhow::Error>(())
             })
             .await?;

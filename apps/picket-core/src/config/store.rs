@@ -2124,28 +2124,6 @@ fn new_model_epoch(tx: &Transaction<'_>, feed: &str) -> Result<()> {
     Ok(())
 }
 
-/// A restored provider that this release's preset points elsewhere than the document's
-/// definition did (#70): what the document kept of the old source (its listing, its `k` choice,
-/// its feeds' model epochs, content hashes and staleness references) goes, as for an edit that
-/// points it elsewhere. Run after the feed side of the restore.
-pub fn restored_elsewhere(tx: &Transaction<'_>, provider: &str) -> Result<()> {
-    tx.execute(
-        "UPDATE feed_provider_state SET listing_json = NULL, skipped_json = NULL,
-             capacity_skipped_json = NULL, k_choice_json = NULL
-         WHERE provider_id = ?1",
-        [provider],
-    )?;
-    let feeds: Vec<String> = {
-        let mut st = tx.prepare("SELECT id FROM feeds WHERE provider_id = ?1")?;
-        st.query_map([provider], |r| r.get(0))?
-            .collect::<rusqlite::Result<_>>()?
-    };
-    for f in feeds {
-        new_model_epoch(tx, &f)?;
-    }
-    Ok(())
-}
-
 /// Writes a feed provider and what its edit changes (feeds.md §3 "Editing a feed provider"): a
 /// new `module` or `config` clears the `last` of the provider and of each of its feeds, gives
 /// them new source generations and makes the provider due at once; one that points elsewhere

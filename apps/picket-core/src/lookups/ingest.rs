@@ -484,23 +484,7 @@ pub async fn apply(
     queries: Vec<QueryInfo>,
     records: Vec<LookupRecord>,
 ) -> anyhow::Result<Applied> {
-    apply_within(state, edge, queries, records, None).await
-}
-
-/// True once a config restore overtook a log batch ([`crate::logs::ingest`]).
-pub type Stale = std::sync::Arc<dyn Fn() -> bool + Send + Sync>;
-
-/// [`apply`] for a log batch a config restore may overtake (`stale`): its transaction and its
-/// metric increments commit nothing once `stale` holds, and it fails with
-/// [`crate::logs::ingest::RestoreOvertook`] instead.
-pub async fn apply_within(
-    state: &AppState,
-    edge: &str,
-    queries: Vec<QueryInfo>,
-    records: Vec<LookupRecord>,
-    stale: Option<Stale>,
-) -> anyhow::Result<Applied> {
-    apply_batch(state, edge, queries, records, stale, false)
+    apply_batch(state, edge, queries, records, false)
         .await
         .map(|(applied, _)| applied)
 }
@@ -512,7 +496,7 @@ pub async fn apply_observed(
     queries: Vec<QueryInfo>,
     records: Vec<LookupRecord>,
 ) -> anyhow::Result<(Applied, Vec<super::receipts::Receipt>)> {
-    apply_batch(state, edge, queries, records, None, true).await
+    apply_batch(state, edge, queries, records, true).await
 }
 
 async fn apply_batch(
@@ -520,7 +504,6 @@ async fn apply_batch(
     edge: &str,
     queries: Vec<QueryInfo>,
     records: Vec<LookupRecord>,
-    stale: Option<Stale>,
     observe: bool,
 ) -> anyhow::Result<(Applied, Vec<super::receipts::Receipt>)> {
     let model = state.lookups.model();
@@ -590,19 +573,14 @@ async fn apply_batch(
     let holds = state.lookups.scan_holds.clone();
     let edge_s = edge.to_string();
     let m2 = model.clone();
-    let st = stale.clone();
     let outbox_clock = state.clock.clone();
     let timing_writer = admissions
         .iter()
         .any(|a| a.trace_query.is_some())
         .then(|| super::waterfall::Writer::get(state).clone());
-    let restore_generation = state.restore.generation();
     let (applied, ch, admitted, blocks_changed, new_rules, dropped, receipts, publish_timings) = state
         .db
         .write(move |c| {
-            if st.as_ref().is_some_and(|s| s()) {
-                return Err(crate::logs::ingest::RestoreOvertook.into());
-            }
             let tx = c.transaction()?;
             let mut out = Applied::default();
             let mut pending = Vec::new();
@@ -886,7 +864,7 @@ async fn apply_batch(
             me.committed(&ch);
             let publish_timings = timing_writer
                 .zip(queued)
-                .map(|(writer, queued)| writer.admissions(&edge_s, queued, restore_generation, timing_links));
+                .map(|(writer, queued)| writer.admissions(&edge_s, queued, timing_links));
             Ok::<_, anyhow::Error>((
                 out,
                 ch,
@@ -929,10 +907,7 @@ async fn apply_batch(
             n as f64,
         ));
     }
-    let guard = stale.map(|s| -> crate::metrics::store::WriteGuard { std::sync::Arc::new(move || !s()) });
-    if !state.metrics.count_if(&state.metrics_db, metrics, guard).await {
-        return Err(crate::logs::ingest::RestoreOvertook.into());
-    }
+    state.metrics.count(&state.metrics_db, metrics).await;
     if woke {
         state.lookups.queue.claims.wake.notify_one();
     }

@@ -420,7 +420,7 @@ describe("DNSSEC results and the queue follow core's events, and poll only witho
     return typeof v === "function" ? (v as (x: unknown) => unknown)(query) : v;
   }
 
-  describe("P3: live events (temp_allow, dnssec, restore) and what still polls", () => {
+  describe("live dnssec events, and what still polls", () => {
 
     it("reads DNSSEC results and the queue again on a dnssec event; dnssec_queued reads the queue alone; alerts of any kind neither (core a3eb6d5)", async () => {
       const { calls } = mockApi();

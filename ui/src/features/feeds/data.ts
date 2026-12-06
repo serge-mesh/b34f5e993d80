@@ -55,9 +55,9 @@ export async function fetchManualFile(id: string, signal?: AbortSignal): Promise
 }
 
 /**
- * A read of a manual feed's file still out when a restore lands is cancelled and sent again
+ * A read of a manual feed's file still out when a recovery lands is cancelled and sent again
  * (TanStack's refetch replaces a read only for a query that already has data): whoever awaits it
- * (the editor's first download, before any editor is open to tell; a reload) gets the restored
+ * (the editor's first download, before any editor is open to tell; a reload) gets the recovered
  * file, and the replaced file's answer never becomes the editor's text or base.
  */
 export function rereadFileOut(qc: QueryClient, id: string) {

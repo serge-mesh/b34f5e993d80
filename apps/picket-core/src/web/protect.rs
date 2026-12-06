@@ -138,6 +138,9 @@ pub fn host_allowed(state: &SharedState, req: &Request) -> bool {
     }
 }
 
+/// The header a page sends its dataset id in (`GET identity`'s `dataset`) with each change.
+pub const DATASET_HEADER: &str = "x-picket-dataset";
+
 /// Whether a request must carry `X-Picket-UI: 1` (step 4 of [`guard`]; the OpenAPI document's
 /// `ui` security scheme marks the same operations).
 pub(crate) fn is_mutating(m: &Method) -> bool {
@@ -218,6 +221,37 @@ pub async fn guard(State(state): State<SharedState>, mut req: Request, next: Nex
             Auth::Missing => return session::unauthenticated(tls, false),
             Auth::Ended => return session::unauthenticated(tls, true),
         }
+    }
+
+    // 6. No change while the install this start runs is unconfirmed (decision record 0240): a
+    // rollback would undo it. Confirmation follows the listeners within moments.
+    if is_mutating(req.method())
+        && !state.recovery.confirmed()
+        && !signs_in_or_out(req.method(), req.uri().path())
+    {
+        return ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "starting",
+            "core is finishing an instance recovery; try again in a moment",
+        )
+        .into_response();
+    }
+
+    // 7. A change from a page that read another dataset (decision record 0240): an instance
+    // recovery replaced what it was made from. Checked once the session is: a recovery ends every
+    // session, so a page of the replaced dataset is asked to sign in first, and the dataset is
+    // never told to a request without one. Signing in and out change no data.
+    if is_mutating(req.method())
+        && let Some(d) = req.headers().get(DATASET_HEADER)
+        && d.as_bytes() != state.recovery.dataset.as_bytes()
+        && !signs_in_or_out(req.method(), req.uri().path())
+    {
+        return ApiError::new(
+            StatusCode::CONFLICT,
+            "dataset_replaced",
+            "an instance recovery replaced the data this page read; reload it and make the change again",
+        )
+        .into_response();
     }
     next.run(req).await
 }

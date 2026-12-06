@@ -15,7 +15,6 @@
 //! | [`stale`] | `feed_stale` (feed-scheduling.md §8) |
 //! | [`sqs`] | the `sqs` trigger's long polls (feed-scheduling.md §7) |
 //! | [`transfer`] | export and import of a feed's entries (feeds.md §4) |
-//! | [`restore`] | the feed side of the config export and restore (core.md §2) |
 //! | [`dirty`] | bundles a feed change made dirty, for the compiler (bundles.md §2) |
 //! | [`presets`] | bundled feed presets (feeds.md §9) |
 //! | [`api`] | the UI API routes for feed providers and feeds |
@@ -53,8 +52,7 @@
 //!
 //! `feed_hits` comes from attribution (`logs::analysis`, core.md §6). The learner's acceptance
 //! backtests on recorded OISD, AdGuard and jpgpi250 histories are [`schedule::backtest`]'s tests
-//! (feed-scheduling.md §6). The config export document and restore endpoint are
-//! `config::export`'s ([`restore`] holds the feed side).
+//! (feed-scheduling.md §6).
 //!
 //! **Clocks:** due times are wall-clock (cron, phases), but the loop sleeps for durations and
 //! re-reads the clock at least every 30 s. The expiry sweep waits for a synchronised clock (it
@@ -78,7 +76,6 @@ pub mod presets;
 mod proxy;
 pub mod purge;
 pub mod rebuild;
-pub mod restore;
 pub mod retention;
 pub mod schedule;
 pub mod select;
@@ -617,17 +614,6 @@ impl Feeds {
             counts
         })
         .unwrap_or_default()
-    }
-
-    /// After a config restore deleted every feed store's rows (on the writer, right after its
-    /// commit): the stores' views go, and with them their files once the last reader is done.
-    pub(crate) fn forget_stores(&self, reg: &crate::store::feed::Registry) {
-        self.maintain.forget();
-        for v in reg.views() {
-            reg.remove(v.dir);
-            #[expect(clippy::let_underscore_must_use, reason = "best-effort filesystem cleanup")]
-            let _ = reg.fs().remove_dir(&reg.feed_dir(v.dir));
-        }
     }
 
     /// A slot for one manual feed upload or import, if one is free (README §2 Bounded).
@@ -1551,42 +1537,8 @@ impl Feeds {
         self.claims.wake.notify_one();
     }
 
-    /// After a config restore (core.md §2), on the writer right after its commit: forgets the
-    /// providers and feeds this runtime holds that aren't checking or busy, so the next reload
-    /// loads every one as new (each provider's first check due at once, each manual feed's file
-    /// run). The feeds in `busy` come back busy with their save queued: the restore applies their
-    /// applied blob first, then their file runs.
-    pub(crate) fn forget_for_restore(&self, busy: &[String]) {
-        if let Ok(mut pools) = self.provider_pools.lock() {
-            pools.clear();
-        }
-        self.with(|i| {
-            i.providers.retain(|_, p| p.checking);
-            i.feeds.retain(|_, f| f.busy);
-            for f in busy {
-                let e = i.feeds.entry(f.clone()).or_default();
-                e.busy = true;
-                e.queued_save = true;
-            }
-        });
-        if let Ok(mut l) = self.learners.lock() {
-            l.clear();
-        }
-        self.claims.wake.notify_one();
-    }
-
-    /// Runs the manual feed's saved file once its current run ends (after a restored applied
-    /// blob's run, core.md §2).
-    pub(crate) fn queue_save(&self, feed: &str) {
-        self.with(|i| {
-            if let Some(f) = i.feeds.get_mut(feed) {
-                f.queued_save = true;
-            }
-        });
-    }
-
     /// Starts (or queues) the run of a manual feed's current file (a save, or the run core makes
-    /// at start and after a restore for a file no run has read yet; feeds.md §1).
+    /// at start for a file no run has read yet; feeds.md §1).
     pub fn trigger_manual(&self, state: &SharedState, feed: &str) -> Triggered {
         let decision = self.with(|i| {
             let Some(f) = i.feeds.get_mut(feed) else {

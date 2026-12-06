@@ -152,9 +152,9 @@ pub struct Pause {
 pub struct Analysis {
     scan_counts: Mutex<[crate::queues::report::Counts; 2]>,
     /// Exclusive start and inclusive end of each active batch, bounded by the running partitions.
-    active_batches: Mutex<HashMap<(u64, Timestamp), (i64, i64)>>,
+    active_batches: Mutex<HashMap<Timestamp, (i64, i64)>>,
     pub(crate) claims: Arc<crate::queues::Claims<Timestamp>>,
-    pub(crate) retro_claims: Arc<crate::queues::Claims<(u64, Timestamp)>>,
+    pub(crate) retro_claims: Arc<crate::queues::Claims<Timestamp>>,
     pub(crate) progress: tokio::sync::watch::Sender<()>,
     pub caches: ReplayCaches,
     pub cold: ColdCache,
@@ -334,12 +334,6 @@ impl Analysis {
         } else {
             self.claims.activity()
         })
-    }
-
-    pub(crate) fn reset_scan_counts(&self) {
-        let mut counts = self.scan_counts.lock().unwrap_or_else(|e| e.into_inner());
-        *counts = Default::default();
-        self.backlog.store(0, Ordering::Relaxed);
     }
 
     pub fn backlog(&self) -> u64 {
@@ -635,8 +629,8 @@ pub async fn forget_hour(state: &AppState, hour: Timestamp) -> anyhow::Result<()
 }
 
 /// Drops the progress rows of hours that ended before the retention window and have no partition
-/// file (deleted by retention before a stop let it drop them; a restore empties these tables in
-/// its own transaction). Only such hours: ingest stores no record older than the window
+/// file (deleted by retention before a stop let it drop them; a backup leaves these tables empty,
+/// decision record 0240). Only such hours: ingest stores no record older than the window
 /// (core.md §6), so no partition can appear for them again, while an hour inside the window may
 /// get its file at any moment — the progress of a partition made right after a listing, whose
 /// first batch committed before this write, is never taken (README §2 Restarts: nothing analysed
@@ -839,7 +833,6 @@ impl crate::queues::scan::Scan for AnalysisScan {
 
 /// Wait for this partition's committed cursor, including a commit before subscription.
 pub async fn wait_for_record(state: &AppState, hour: Timestamp, rowid: i64) -> anyhow::Result<()> {
-    let generation = state.restore.generation();
     let mut signal = state.analysis.progress.subscribe();
     loop {
         let key = hour_key(&hour);
@@ -847,10 +840,6 @@ pub async fn wait_for_record(state: &AppState, hour: Timestamp, rowid: i64) -> a
             .db
             .read(move |c| Ok::<_, anyhow::Error>(progress_get(c, &key, PROGRESS)?))
             .await?;
-        anyhow::ensure!(
-            state.restore.is_current(generation),
-            "scan superseded by a restore"
-        );
         if cursor >= rowid {
             return Ok(());
         }
@@ -867,9 +856,6 @@ pub async fn wait_for_record(state: &AppState, hour: Timestamp, rowid: i64) -> a
 /// is full (the next turn waits rather than spins).
 pub async fn batches(state: &SharedState) -> anyhow::Result<bool> {
     let an = state.analysis.clone();
-    if state.restore.logs_pending() {
-        return Ok(false);
-    }
     let mut ran = 0;
     let mut tried: BTreeSet<Timestamp> = BTreeSet::new();
     while ran < TURN_BATCHES {
@@ -950,19 +936,12 @@ pub async fn drain_retro(state: &SharedState) -> anyhow::Result<usize> {
 }
 
 async fn sample_backlog(state: &AppState) {
-    let generation = state.restore.generation();
-    if state.restore.logs_pending() {
-        return;
-    }
-    let result = read_scan_counts(state, generation).await;
+    let result = read_scan_counts(state).await;
     let mut published = state
         .analysis
         .scan_counts
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    if !state.restore.is_current(generation) {
-        return;
-    }
     match result {
         Ok(counts) => {
             state.analysis.backlog.store(
@@ -999,10 +978,7 @@ fn analysis_depth(
     )
 }
 
-async fn read_scan_counts(
-    state: &AppState,
-    generation: u64,
-) -> anyhow::Result<[crate::queues::report::Counts; 2]> {
+async fn read_scan_counts(state: &AppState) -> anyhow::Result<[crate::queues::report::Counts; 2]> {
     use crate::queues::report::Counts;
     let batches = state
         .analysis
@@ -1049,8 +1025,7 @@ async fn read_scan_counts(
             };
             let hk = hour_key(&hour);
             let after = analysis.get(&hk).copied().unwrap_or(0);
-            let (n, running, oldest) =
-                analysis_depth(&p.conn, after, batches.get(&(generation, hour)).copied())?;
+            let (n, running, oldest) = analysis_depth(&p.conn, after, batches.get(&hour).copied())?;
             counts[0].in_flight += running;
             let (seen, closed, run, in_progress) = retro.get(&hk).copied().unwrap_or_default();
             let late: bool = p.conn.query_row(
@@ -1060,7 +1035,7 @@ async fn read_scan_counts(
             )?;
             let close = hour + jiff::SignedDuration::from_hours(1) + super::retro::CLOSE_GRACE;
             let retro_due = !closed || late || in_progress || run < newest;
-            let retro_active = retro_running.contains(&(generation, hour));
+            let retro_active = retro_running.contains(&hour);
             counts[1].in_flight += u64::from(retro_active);
             for (i, units, at) in [
                 (0, n, oldest.as_deref().and_then(crate::util::parse_ts)),
@@ -1185,7 +1160,7 @@ fn load_batch(store: &super::LogStore, hour: Timestamp, after: i64) -> anyhow::R
 
 struct ActiveBatch<'a> {
     analysis: &'a Analysis,
-    key: (u64, Timestamp),
+    key: Timestamp,
 }
 
 impl Drop for ActiveBatch<'_> {
@@ -1203,10 +1178,6 @@ pub async fn run_batch(state: &SharedState, hour: Timestamp) -> anyhow::Result<(
     let an = state.analysis.clone();
     let lock = an.batch_lock(hour);
     let _g = lock.lock().await;
-    if state.restore.logs_pending() {
-        return Ok((0, false));
-    }
-    let generation = state.restore.generation();
     let hk = hour_key(&hour);
     let after = {
         let hk = hk.clone();
@@ -1224,10 +1195,10 @@ pub async fn run_batch(state: &SharedState, hour: Timestamp) -> anyhow::Result<(
     an.active_batches
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .insert((generation, hour), (after, last.rowid));
+        .insert(hour, (after, last.rowid));
     let _active = ActiveBatch {
         analysis: &an,
-        key: (generation, hour),
+        key: hour,
     };
     let mut more = recs.len() >= BATCH;
     let model = an.model(state).await?;
@@ -1317,7 +1288,7 @@ pub async fn run_batch(state: &SharedState, hour: Timestamp) -> anyhow::Result<(
         .filter(|(_, x)| !x.skipped)
         .map(|(r, _)| r.clone())
         .collect();
-    let admission = crate::dnssec::admit(state, &plain, generation).await?;
+    let admission = crate::dnssec::admit(state, &plain).await?;
     // 3. core.db: every effect and the progress, in one transaction.
     let settings = state.settings();
     let per_alert = settings.alerts.evidence_per_alert;
@@ -1332,7 +1303,6 @@ pub async fn run_batch(state: &SharedState, hour: Timestamp) -> anyhow::Result<(
         })
         .collect();
     let alerts = state.alerts.clone();
-    let gate = state.restore.clone();
     let clock = state.clock.clone();
     let committed = {
         let an = an.clone();
@@ -1342,12 +1312,9 @@ pub async fn run_batch(state: &SharedState, hour: Timestamp) -> anyhow::Result<(
         state
             .db
             .write(move |c| {
-                if !gate.is_current(generation) {
-                    return Ok(None);
-                }
                 let tx = c.transaction()?;
-                // One pass at a time moves a partition's progress (the batch lock); a restore or
-                // a repeat that got here first leaves nothing to do.
+                // One pass at a time moves a partition's progress (the batch lock); a repeat that
+                // got here first leaves nothing to do.
                 if progress_get(&tx, &hk, PROGRESS)? != after {
                     return Ok(None);
                 }
@@ -1510,7 +1477,7 @@ pub async fn run_batch(state: &SharedState, hour: Timestamp) -> anyhow::Result<(
     for (id, rule) in new_security {
         let st = state.clone();
         tokio::spawn(async move {
-            if let Err(e) = evidence::start_since(&st, generation, id, rule).await {
+            if let Err(e) = evidence::start(&st, id, rule).await {
                 tracing::warn!(error = %format!("{e:#}"), alert = id, "evidence capture failed to start");
             }
         });
@@ -2063,10 +2030,6 @@ fn wire_mismatch_in(
 /// returns (hits, more work left). A partition whose step fails backs off and the others go on
 /// (README §2); `strict` (tests) ignores back-offs and returns the first failure.
 async fn retro_turn(state: &SharedState, strict: bool) -> anyhow::Result<(usize, bool)> {
-    let generation = state.restore.generation();
-    if state.restore.logs_pending() {
-        return Ok((0, false));
-    }
     state
         .db
         .write(|c| Ok::<_, anyhow::Error>(super::retro::record_new_runs(c)?))
@@ -2089,17 +2052,14 @@ async fn retro_turn(state: &SharedState, strict: bool) -> anyhow::Result<(usize,
             let job = crate::queues::scan::dispatch::<super::retro::RetroScan, _>(
                 state,
                 &an.retro_claims,
-                (generation, hour),
+                hour,
                 "retro_match",
-                (generation, hour, model.clone()),
+                (hour, model.clone()),
             );
             let Some(job) = job else {
                 return Ok((hits_total, true));
             };
             let result = job.await;
-            if !state.restore.is_current(generation) {
-                return Ok((hits_total, false));
-            }
             match result {
                 Ok(Ok(out)) => {
                     an.partition_ok(hour);

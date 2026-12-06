@@ -27,7 +27,7 @@
 //! **At start** ([`sweep_unregistered`], before any runtime that writes blobs starts): every file
 //! in the store that no `blobs` row names goes. Such a file was written by a run that stopped
 //! before the commit that would have registered it (a compiler's or verdict set's build, an edge
-//! release's registration, a restore's copy); its run's own cleanup never came, and a later
+//! release's registration); its run's own cleanup never came, and a later
 //! one need not name the same bytes (a core upgraded after such a crash offers another release).
 
 use std::path::{Path, PathBuf};
@@ -55,7 +55,6 @@ pub const REFERENCES: &[(&str, &str)] = &[
     ("feed_runs", "blob"),
     ("manual_files", "blob"),
     ("feed_imports", "blob"),
-    ("restore_applied", "blob"),
     // The file a feed's check stored, named in the same transaction, which its ingest job holds
     // in memory until its run names it (`feeds::check`): a download whose bytes an older blob
     // already had would otherwise go in between.

@@ -1,9 +1,11 @@
 import "@testing-library/jest-dom/vitest";
-import { afterEach, vi } from "vitest";
+import { afterAll, afterEach, vi } from "vitest";
 import { cleanup } from "@testing-library/react";
 import { noteViolations, takeViolations } from "./mock-api";
 import { eventViolations } from "./contract";
 import { session } from "@/api/session";
+// Not api/http.ts: its client takes the Request class below when it is first imported.
+import { resetPageDataset } from "@/api/dataset";
 
 function polyfill(target: object, key: PropertyKey, value: unknown) {
   if (Reflect.get(target, key) === undefined) Reflect.set(target, key, value);
@@ -21,10 +23,28 @@ polyfill(Blob.prototype, "stream", function (this: Blob) {
   });
 });
 
+// The routers the file's tests rendered settle before its environment goes (test/render.tsx).
+afterAll(async () => {
+  const routers = (globalThis as { __picketTestRouters?: { routers: Set<{ state: { status: string } }> } }).__picketTestRouters?.routers;
+  if (!routers) return;
+  // At most 2 s: a router that never settles doesn't hold the file up.
+  await vi
+    .waitFor(
+      () => {
+        if ([...routers].some((r) => r.state.status !== "idle")) throw new Error("a router is still loading");
+      },
+      { timeout: 2000, interval: 20 },
+    )
+    .catch(() => undefined);
+  routers.clear();
+});
+
 afterEach(() => {
   cleanup();
   // The sign-in state is the page's, module-wide: each test starts signed in.
   session.set("ok");
+  // The dataset the page read is module-wide too: each test's page reads its own.
+  resetPageDataset();
   const refused = takeViolations();
   if (refused.length) throw new Error(`The UI sent requests core would refuse (test/contract.ts):\n${[...new Set(refused)].join("\n")}`);
 });

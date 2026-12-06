@@ -454,8 +454,8 @@ pub fn context_in(tx: &Transaction<'_>, id: i64) -> rusqlite::Result<Option<Cont
 }
 
 /// Ends an item with its result row; returns the item's context as it stood, or `None` when the
-/// item is no longer queued (a restore emptied the queue while it was checked, core.md §2): then
-/// nothing is stored.
+/// item is no longer queued (its provider's flush or the queue's retention took it while it was
+/// checked): then nothing is stored.
 pub fn finish_in(
     tx: &Transaction<'_>,
     it: &Item,

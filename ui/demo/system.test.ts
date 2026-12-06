@@ -29,16 +29,11 @@ describe("the demo Secrets endpoint", () => {
     expect(request("GET", "/secrets").body).toMatchObject({ items: seeded });
   });
 
-  it("lists the restored secret state and omits values from the response", () => {
+  it("shows no recovery, and refuses a backup and a recovery it can't make", () => {
     const request = demo();
-    const restored = request("PUT", "/config/export", {
-      format_version: 1,
-      configuration: { secrets: [{ name: "github_token" }, { name: "new_key", value: "demo value" }, { name: "missing_key" }] },
-    });
-    expect(restored.body).toMatchObject({ missing_secrets: ["missing_key"] });
-    const list = request("GET", "/secrets");
-    expect(list.status).toBe(200);
-    expect((list.body as { items: unknown[] }).items).toEqual([summary("github_token", true), summary("new_key", true), summary("missing_key", false)]);
+    expect(request("GET", "/instance/recovery")).toMatchObject({ status: 200, body: { current: null, recent: [], restarting: false } });
+    expect(request("GET", "/instance/backup").status).toBe(403);
+    expect(request("POST", "/instance/recovery", "a backup").status).toBe(403);
   });
 });
 

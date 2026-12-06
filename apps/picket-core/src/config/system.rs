@@ -148,24 +148,6 @@ pub fn cloudflare_upstreams() -> Vec<UpstreamDef> {
 /// Creates every missing system object inside `tx`. Returns what it created as
 /// `(entity, id)` pairs. Manual files of new system feeds go to the blob store under
 /// `data_dir`.
-/// Adds the system objects `m` lacks, as [`ensure`] would create them (a restored document from
-/// a release without some of them is checked with them in place).
-pub fn fill_missing(m: &mut super::model::Model) {
-    for (feed, _) in system_feeds() {
-        m.feeds.entry(feed.id.clone()).or_insert(feed);
-    }
-    for (id, action, feeds) in SYSTEM_BUNDLES {
-        m.bundles
-            .entry(id.to_string())
-            .or_insert_with(|| system_bundle(id, *action, feeds));
-    }
-    if !m.upstream_groups.contains_key(CLOUDFLARE_GROUP) {
-        m.upstream_groups
-            .insert(CLOUDFLARE_GROUP.into(), cloudflare_group());
-        super::net_live::add_owned(m);
-    }
-}
-
 pub fn ensure(tx: &Transaction<'_>, data_dir: &Path) -> Result<Vec<(EntityKind, String)>> {
     let model = store::load_model(tx)?;
     let mut created = Vec::new();

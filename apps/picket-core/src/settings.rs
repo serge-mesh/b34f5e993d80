@@ -542,21 +542,6 @@ pub fn release_keys() -> Vec<String> {
 // ---------------------------------------------------------------------------------------------
 // Storage
 
-/// Keys an earlier build had and this one replaced (decision record 0220; `dnssec.listener` and
-/// `dnssec.source_ips` went with the edge listener path, #72): a restore refuses a
-/// document that holds one, since skipping it would restore its replacement's default (the web
-/// port open to everyone for `web.allow_cidrs`). Other unknown keys (a newer release's) are
-/// skipped as before.
-pub const RETIRED: &[&str] = &[
-    "web.allow_cidrs",
-    "lists.allow_cidrs",
-    "metrics.allow_cidrs",
-    "crosscheck.block_page_ips",
-    "crosscheck.resolver",
-    "dnssec.listener",
-    "dnssec.source_ips",
-];
-
 /// Settings whose default is more open than what an admin may have set: who may reach the web
 /// port, the lists and the metrics export, the resolver core asks (system DNS), and the group the
 /// DNSSEC audit sends every audited name to (#72: Cloudflare's by default, where an admin may have
@@ -745,7 +730,7 @@ pub fn write_rows(tx: &rusqlite::Transaction<'_>, rows: &[RowChange]) -> Result<
 
 /// The settings' version (`SettingsView.version`, `PUT settings?base_version=…`; ui/API-NEEDS
 /// A-50): a hash of every key's effective value, so it changes with every write that changes a
-/// value (a restore and a LAN CA rotation included) and stays with one that changes nothing.
+/// value (a LAN CA rotation included) and stays with one that changes nothing.
 pub fn version(settings: &Settings) -> String {
     let bytes = serde_json::to_vec(&flat(settings)).unwrap_or_default();
     blake3::hash(&bytes).to_hex()[..16].to_string()

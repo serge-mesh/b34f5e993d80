@@ -61,7 +61,7 @@ export function ImportSource({
   onChange: (v: ImportSourceValue) => void;
   accept?: string;
   pastePlaceholder?: string;
-  /** Say what kind of feed import it is (not for a config restore). */
+  /** Say what kind of feed import it is. */
   showKind?: boolean;
 }) {
   const [reading, setReading] = React.useState(false);

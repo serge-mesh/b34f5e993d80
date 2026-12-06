@@ -376,8 +376,8 @@ pub fn resolve_definition(
     p: &LookupProviderDef,
 ) -> Result<LookupProviderDef, String> {
     // A named preset that doesn't build (a release without it, parameters it refuses) leaves the
-    // definition unresolvable: a load keeps the one it had (`refreshed`) and a restore refuses
-    // the document, rather than running without the preset's settings (for `dns`, its rules).
+    // definition unresolvable: a load keeps the one it had (`refreshed`) and a recovery refuses
+    // the backup, rather than running without the preset's settings (for `dns`, its rules).
     preset_layer(modules, &p.module, p.preset.as_ref())?;
     let stored = match &p.stored {
         Some(s) => s.clone(),

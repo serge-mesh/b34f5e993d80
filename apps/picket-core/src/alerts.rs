@@ -18,7 +18,7 @@
 //!   event (`web::events::AlertEvent`, api.md §7): one a second at most, listing each changed
 //!   alert once, bounded, so a burst of raises or a bulk delete can't flood the open tabs. Each
 //!   is noted on the writer right after its commit, so the notes follow commit order (an alert's
-//!   latest note is its state) and a config restore's commit splits them exactly (core.md §2).
+//!   latest note is its state).
 //! - **Thresholds:** [`Alerts::condition`] raises a condition alert once it has held for its
 //!   kind's threshold (`alerts.delays.*`, defaults from core.md §9) and resolves it when it
 //!   clears. The held time comes from the condition's own `since`, so it survives restarts.
@@ -529,14 +529,6 @@ impl Alerts {
     /// New alerts dropped because their kind or the table was at its cap.
     pub fn dropped(&self) -> u64 {
         self.dropped.load(Ordering::Relaxed)
-    }
-
-    /// Forgets the open-alert cache after the alerts table was replaced (the config restore);
-    /// call on the writer right after that commit, so the cache follows `alerts` in commit order.
-    pub fn forget_open_set(&self) {
-        if let Ok(mut g) = self.open.lock() {
-            *g = None;
-        }
     }
 
     /// The dedupe keys of open alerts. The cache is filled, and every later change to it made,
@@ -1597,9 +1589,8 @@ mod tests {
         assert!(rx.try_recv().is_err(), "nothing sent one by one");
     }
 
-    /// K1 (core.md §2 "It looks atomic to the user"; api.md §7): alert changes are noted for the
-    /// UI on the writer, right after their commit (so notes follow commit order, and a restore's
-    /// commit splits them exactly): a raise by [`Alerts::committed`] in the caller's write, a
+    /// api.md §7: alert changes are noted for the UI on the writer, right after their commit (so
+    /// notes follow commit order): a raise by [`Alerts::committed`] in the caller's write, a
     /// delete before its write returns (here: when the evidence hook runs on the writer).
     #[tokio::test]
     async fn changes_are_noted_on_the_writer_right_after_their_commit() {

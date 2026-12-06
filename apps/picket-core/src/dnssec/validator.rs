@@ -337,9 +337,7 @@ impl Limiter {
 type ChainKey = (String, u16);
 type ChainMap = HashMap<ChainKey, (Vec<u8>, Option<Answered>, Instant)>;
 
-/// Chain answers cached per their TTLs, shared by every validation (core.md §8). Entries carry
-/// the restore generation they were fetched in: a validation that began before a config restore
-/// adds nothing after it ([`ChainCache::reset_to`]; core.md §2).
+/// Chain answers cached per their TTLs, shared by every validation (core.md §8).
 #[derive(Default)]
 pub struct ChainCache {
     inner: Mutex<ChainInner>,
@@ -349,7 +347,6 @@ pub struct ChainCache {
 struct ChainInner {
     map: ChainMap,
     order: VecDeque<ChainKey>,
-    generation: u64,
 }
 
 impl ChainCache {
@@ -359,16 +356,12 @@ impl ChainCache {
         (Instant::now() < *until).then(|| (wire.clone(), by.clone()))
     }
 
-    /// Caches an answer fetched by a validation of restore generation `generation` (none when
-    /// the cache has moved on to another).
-    fn put(&self, generation: u64, key: (String, u16), wire: Vec<u8>, by: Option<Answered>, ttl: u32) {
+    /// Caches an answer a validation fetched, with the member that gave it.
+    fn put(&self, key: (String, u16), wire: Vec<u8>, by: Option<Answered>, ttl: u32) {
         if ttl == 0 {
             return;
         }
         let Ok(mut g) = self.inner.lock() else { return };
-        if g.generation != generation {
-            return;
-        }
         let until = Instant::now() + Duration::from_secs(u64::from(ttl.min(CHAIN_CACHE_MAX_TTL)));
         if g.map.insert(key.clone(), (wire, by, until)).is_none() {
             g.order.push_back(key);
@@ -384,16 +377,6 @@ impl ChainCache {
         if let Ok(mut g) = self.inner.lock() {
             g.map.clear();
             g.order.clear();
-        }
-    }
-
-    /// Drops every entry and takes only answers of restore generation `generation` from now on
-    /// (a restore, on the writer right after its commit).
-    pub fn reset_to(&self, generation: u64) {
-        if let Ok(mut g) = self.inner.lock() {
-            g.map.clear();
-            g.order.clear();
-            g.generation = generation;
         }
     }
 
@@ -739,15 +722,13 @@ pub struct SigWindow {
     pub at: u64,
 }
 
-/// The shared parts of every validation: the resolver, the chain cache and the limiter, and the
-/// restore generation the validations run in (what they cache is of that generation).
+/// The shared parts of every validation: the resolver, the chain cache and the limiter.
 #[derive(Clone)]
 pub struct Shared {
     pub resolver: Arc<dyn ChainResolver>,
     pub cache: Arc<ChainCache>,
     pub limiter: Arc<Limiter>,
     pub anchors: Arc<TrustAnchors>,
-    pub generation: u64,
 }
 
 /// The `DnsHandle` hickory's validator runs over (core.md §8).
@@ -975,9 +956,7 @@ impl Adapter {
             }
         }
         if !is_fallback {
-            self.shared
-                .cache
-                .put(self.shared.generation, key, wire.clone(), by, cache_ttl(&msg));
+            self.shared.cache.put(key, wire.clone(), by, cache_ttl(&msg));
             self.record_chain(&q, &wire);
         }
         self.respond(&q, wire, is_fallback, false)
@@ -1142,11 +1121,10 @@ type MemoMap = HashMap<String, Vec<((u64, u64), Instant, Verdict)>>;
 /// it was used, and a chain answer is cached no longer than this either.
 pub const MEMO_MAX_AGE: Duration = Duration::from_secs(CHAIN_CACHE_MAX_TTL as u64);
 
-/// Verdicts reused by answer id. Like the chain cache, it takes verdicts only from validations
-/// of its restore generation ([`CryptoMemo::reset_to`]; core.md §2).
+/// Verdicts reused by answer id.
 #[derive(Default)]
 pub struct CryptoMemo {
-    inner: Mutex<(MemoMap, VecDeque<String>, u64)>,
+    inner: Mutex<(MemoMap, VecDeque<String>)>,
 }
 
 impl CryptoMemo {
@@ -1171,15 +1149,12 @@ impl CryptoMemo {
             })
     }
 
-    /// Keeps a verdict a validation of restore generation `generation` found.
-    pub fn put(&self, generation: u64, answer_id: &str, v: &Verdict) {
+    /// Keeps a verdict a validation found.
+    pub fn put(&self, answer_id: &str, v: &Verdict) {
         if v.retry() || v.unreachable {
             return;
         }
         let Ok(mut g) = self.inner.lock() else { return };
-        if g.2 != generation {
-            return;
-        }
         let list = g.0.entry(answer_id.to_string()).or_default();
         let new = list.is_empty();
         list.retain(|(_, found, _)| found.elapsed() < MEMO_MAX_AGE);
@@ -1204,16 +1179,6 @@ impl CryptoMemo {
         if let Ok(mut g) = self.inner.lock() {
             g.0.clear();
             g.1.clear();
-        }
-    }
-
-    /// Forgets every verdict and takes only those of restore generation `generation` from now
-    /// on (a restore).
-    pub fn reset_to(&self, generation: u64) {
-        if let Ok(mut g) = self.inner.lock() {
-            g.0.clear();
-            g.1.clear();
-            g.2 = generation;
         }
     }
 }

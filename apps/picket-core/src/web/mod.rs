@@ -470,7 +470,7 @@ pub struct ServeLimits {
     /// How long a client may take to send a JSON request body ([`error::ApiJson`]; at most
     /// [`API_BODY_LIMIT`]), so a stalled body can't hold a connection or an HTTP/2 stream for
     /// ever (`408` past it). Streamed uploads keep their own deadlines (`feeds::manual`,
-    /// `config::export`).
+    /// `recovery::api`).
     pub body_timeout: Duration,
     /// Concurrent streams per HTTP/2 connection.
     pub h2_streams: u32,

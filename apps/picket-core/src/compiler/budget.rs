@@ -102,43 +102,10 @@ pub fn resolve(
     sizes: &BTreeMap<String, HeadSize>,
     parts: &BTreeMap<String, Vec<(String, u64)>>,
 ) -> Resolved {
-    resolve_with_restore(budgets, needed, current, named, sizes, parts, None)
-}
-
-/// A restore keeps selected heads until their downloaded feeds have run. Include those
-/// exact heads in both budgets. They stay pinned even if the current version gets compacted.
-pub fn resolve_with_restore(
-    budgets: &Budgets,
-    needed: &BTreeSet<String>,
-    current: &BTreeMap<String, String>,
-    named: Option<&BTreeMap<String, String>>,
-    sizes: &BTreeMap<String, HeadSize>,
-    parts: &BTreeMap<String, Vec<(String, u64)>>,
-    restored: Option<&BTreeMap<String, String>>,
-) -> Resolved {
-    let pinned = |bundle: &String| restored.and_then(|pins| pins.get(bundle));
-    let wanted = |bundle: &String| pinned(bundle).or_else(|| current.get(bundle));
-    let size = |h: &str| sizes.get(h).map_or(0, HeadSize::total);
-    let ov = |h: &str| sizes.get(h).map_or(0, |s| s.overlay_bytes);
-    let total = |heads: &BTreeMap<String, String>| {
-        heads.values().fold(budgets.verdict_directories, |total, h| {
-            total.saturating_add(size(h))
-        })
-    };
-    let overlay = |heads: &BTreeMap<String, String>| {
-        heads
-            .values()
-            .map(|h| ov(h))
-            .sum::<u64>()
-            .saturating_add(budgets.fixed_overlay)
-            .saturating_add(budgets.sets.values().fold(0u64, |a, b| a.saturating_add(*b)))
-    };
-    let bundle_over = |heads: &BTreeMap<String, String>| total(heads) > budgets.bundle;
-    let overlay_over = |heads: &BTreeMap<String, String>| overlay(heads) > budgets.overlay;
-    let fits = |heads: &BTreeMap<String, String>| !bundle_over(heads) && !overlay_over(heads);
-    let mut heads: BTreeMap<String, String> = needed
+    let fit = Fit { budgets, sizes };
+    let heads: Heads = needed
         .iter()
-        .filter_map(|b| wanted(b).map(|h| (b.clone(), h.clone())))
+        .filter_map(|b| current.get(b).map(|h| (b.clone(), h.clone())))
         .collect();
     let mut out = Resolved {
         budget: budgets.bundle,
@@ -149,138 +116,200 @@ pub fn resolve_with_restore(
     };
     // The heads the edge should run pass its overlay budget: compact the largest overlays first
     // until they would fit (bundles.md §5), bundle parts and verdict sets alike.
-    if overlay_over(&heads) {
-        // (bytes, the bundle or None for a verdict set, the part id or the provider)
-        let mut cands: Vec<(u64, Option<&String>, &String)> = heads
-            .keys()
-            .filter(|b| pinned(b).is_none())
-            .flat_map(|b| {
-                parts
-                    .get(b)
-                    .into_iter()
-                    .flatten()
-                    .filter(|(_, n)| *n > 0)
-                    .map(move |(p, n)| (*n, Some(b), p))
-            })
-            .collect();
-        cands.extend(
-            budgets
-                .sets
-                .iter()
-                .filter(|(_, n)| **n > 0)
-                .map(|(p, n)| (*n, None, p)),
-        );
-        cands.sort_by(|x, y| y.0.cmp(&x.0).then(x.1.cmp(&y.1)).then(x.2.cmp(y.2)));
-        let mut left = overlay(&heads);
-        for (n, b, p) in cands {
-            if left <= budgets.overlay {
-                break;
-            }
-            match b {
-                Some(b) => {
-                    out.compact.entry(b.clone()).or_default().insert(p.clone());
-                }
-                None => {
-                    out.rebase_sets.insert(p.clone());
-                }
-            }
-            left = left.saturating_sub(n);
-        }
+    if fit.overlay_over(&heads) {
+        plan_compaction(&fit, &heads, parts, &mut out);
     }
-    let finish = |mut out: Resolved, heads: BTreeMap<String, String>| {
-        out.total = total(&heads);
-        out.overlay = overlay(&heads);
-        out.heads = heads;
-        out
-    };
-    if out.verdict_directory_hold.is_some() || fits(&heads) {
-        return finish(out, heads);
+    if out.verdict_directory_hold.is_some() || fit.fits(&heads) {
+        return fit.finish(out, heads);
     }
-    // How much a bundle's head adds in the dimensions that are over.
-    let excess = |heads: &BTreeMap<String, String>, h: &str, was: Option<&str>| {
+    match named {
+        Some(n) => keep_named(&fit, current, n, heads, out),
+        None => leave_out(&fit, heads, out),
+    }
+}
+
+/// Bundle → head.
+type Heads = BTreeMap<String, String>;
+
+/// What heads cost against an edge's budgets (module docs).
+struct Fit<'a> {
+    budgets: &'a Budgets,
+    sizes: &'a BTreeMap<String, HeadSize>,
+}
+
+impl Fit<'_> {
+    fn size(&self, h: &str) -> u64 {
+        self.sizes.get(h).map_or(0, HeadSize::total)
+    }
+
+    fn ov(&self, h: &str) -> u64 {
+        self.sizes.get(h).map_or(0, |s| s.overlay_bytes)
+    }
+
+    fn total(&self, heads: &Heads) -> u64 {
+        heads.values().fold(self.budgets.verdict_directories, |total, h| {
+            total.saturating_add(self.size(h))
+        })
+    }
+
+    fn overlay(&self, heads: &Heads) -> u64 {
+        heads
+            .values()
+            .map(|h| self.ov(h))
+            .sum::<u64>()
+            .saturating_add(self.budgets.fixed_overlay)
+            .saturating_add(self.budgets.sets.values().fold(0u64, |a, b| a.saturating_add(*b)))
+    }
+
+    fn bundle_over(&self, heads: &Heads) -> bool {
+        self.total(heads) > self.budgets.bundle
+    }
+
+    fn overlay_over(&self, heads: &Heads) -> bool {
+        self.overlay(heads) > self.budgets.overlay
+    }
+
+    fn fits(&self, heads: &Heads) -> bool {
+        !self.bundle_over(heads) && !self.overlay_over(heads)
+    }
+
+    /// How much a bundle's head adds in the dimensions that are over.
+    fn excess(&self, heads: &Heads, h: &str, was: Option<&str>) -> u64 {
         let mut d = 0u64;
-        if bundle_over(heads) {
-            d = d.saturating_add(size(h).saturating_sub(was.map_or(0, &size)));
+        if self.bundle_over(heads) {
+            d = d.saturating_add(self.size(h).saturating_sub(was.map_or(0, |w| self.size(w))));
         }
-        if overlay_over(heads) {
-            d = d.saturating_add(ov(h).saturating_sub(was.map_or(0, &ov)));
+        if self.overlay_over(heads) {
+            d = d.saturating_add(self.ov(h).saturating_sub(was.map_or(0, |w| self.ov(w))));
         }
         d
-    };
-    // Keep the edge's current head for the bundles that grew most, until it fits.
-    if let Some(n) = named {
-        let mut grown: Vec<(u64, String)> = heads
-            .iter()
-            .filter(|(b, _)| pinned(b).is_none())
-            .filter_map(|(b, h)| {
-                let old = n.get(b).filter(|o| *o != h)?;
-                Some((excess(&heads, h, Some(old)), b.clone()))
-            })
-            .filter(|(d, _)| *d > 0)
-            .collect();
-        grown.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
-        for (_, b) in grown {
-            if fits(&heads) {
-                break;
-            }
-            let (Some(old), Some(wanted)) = (n.get(&b), heads.get(&b).cloned()) else {
-                continue;
-            };
-            heads.insert(b.clone(), old.clone());
-            out.kept.push((b, old.clone(), wanted));
-        }
-        if fits(&heads) {
-            return finish(out, heads);
-        }
-        // Still over: a bundle new to the edge, or budgets lowered below what it runs. The edge
-        // keeps its whole current config; the alert names the bundles that don't fit, a new one
-        // first, then the largest.
-        let mut blame: Vec<(bool, u64, String)> = heads
-            .iter()
-            .map(|(b, h)| (n.contains_key(b), excess(&heads, h, None), b.clone()))
-            .collect();
-        blame.sort_by(|x, y| x.0.cmp(&y.0).then(y.1.cmp(&x.1)).then(x.2.cmp(&y.2)));
-        let mut probe = heads.clone();
-        for (_, _, b) in blame {
-            if fits(&probe) {
-                break;
-            }
-            let wanted = wanted(&b).cloned().unwrap_or_default();
-            let kept = n.get(&b).cloned().unwrap_or_default();
-            probe.remove(&b);
-            if !out.kept.iter().any(|k| k.0 == b) {
-                out.kept.push((b.clone(), kept, wanted));
-            }
-            out.hold.get_or_insert(b);
-        }
-        if out.hold.is_none() {
-            // Nothing to blame (only a fixed share passes the overlay budget): hold anyway.
-            out.hold = heads.keys().next().cloned();
-        }
-        return finish(out, heads);
     }
-    // No config yet: leave out the bundles that add most, until it fits.
-    loop {
-        if fits(&heads) {
+
+    fn finish(&self, mut out: Resolved, heads: Heads) -> Resolved {
+        out.total = self.total(&heads);
+        out.overlay = self.overlay(&heads);
+        out.heads = heads;
+        out
+    }
+}
+
+/// The parts and verdict sets to rebuild as bases, largest overlay first, until `heads` would fit
+/// the overlay budget.
+fn plan_compaction(
+    fit: &Fit<'_>,
+    heads: &Heads,
+    parts: &BTreeMap<String, Vec<(String, u64)>>,
+    out: &mut Resolved,
+) {
+    // (bytes, the bundle or None for a verdict set, the part id or the provider)
+    let mut cands: Vec<(u64, Option<&String>, &String)> = heads
+        .keys()
+        .flat_map(|b| {
+            parts
+                .get(b)
+                .into_iter()
+                .flatten()
+                .filter(|(_, n)| *n > 0)
+                .map(move |(p, n)| (*n, Some(b), p))
+        })
+        .collect();
+    cands.extend(
+        fit.budgets
+            .sets
+            .iter()
+            .filter(|(_, n)| **n > 0)
+            .map(|(p, n)| (*n, None, p)),
+    );
+    cands.sort_by(|x, y| y.0.cmp(&x.0).then(x.1.cmp(&y.1)).then(x.2.cmp(y.2)));
+    let mut left = fit.overlay(heads);
+    for (n, b, p) in cands {
+        if left <= fit.budgets.overlay {
             break;
         }
+        match b {
+            Some(b) => {
+                out.compact.entry(b.clone()).or_default().insert(p.clone());
+            }
+            None => {
+                out.rebase_sets.insert(p.clone());
+            }
+        }
+        left = left.saturating_sub(n);
+    }
+}
+
+/// An edge with a config: keep its current head for the bundles that grew most, until it fits;
+/// when it still doesn't, hold its whole config ([`blame`]).
+fn keep_named(fit: &Fit<'_>, current: &Heads, n: &Heads, mut heads: Heads, mut out: Resolved) -> Resolved {
+    let mut grown: Vec<(u64, String)> = heads
+        .iter()
+        .filter_map(|(b, h)| {
+            let old = n.get(b).filter(|o| *o != h)?;
+            Some((fit.excess(&heads, h, Some(old)), b.clone()))
+        })
+        .filter(|(d, _)| *d > 0)
+        .collect();
+    grown.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+    for (_, b) in grown {
+        if fit.fits(&heads) {
+            break;
+        }
+        let (Some(old), Some(wanted)) = (n.get(&b), heads.get(&b).cloned()) else {
+            continue;
+        };
+        heads.insert(b.clone(), old.clone());
+        out.kept.push((b, old.clone(), wanted));
+    }
+    if !fit.fits(&heads) {
+        blame(fit, current, n, &heads, &mut out);
+    }
+    fit.finish(out, heads)
+}
+
+/// Still over: a bundle new to the edge, or budgets lowered below what it runs. The edge keeps
+/// its whole current config; the alert names the bundles that don't fit, a new one first, then
+/// the largest.
+fn blame(fit: &Fit<'_>, current: &Heads, n: &Heads, heads: &Heads, out: &mut Resolved) {
+    let mut blame: Vec<(bool, u64, String)> = heads
+        .iter()
+        .map(|(b, h)| (n.contains_key(b), fit.excess(heads, h, None), b.clone()))
+        .collect();
+    blame.sort_by(|x, y| x.0.cmp(&y.0).then(y.1.cmp(&x.1)).then(x.2.cmp(&y.2)));
+    let mut probe = heads.clone();
+    for (_, _, b) in blame {
+        if fit.fits(&probe) {
+            break;
+        }
+        let wanted = current.get(&b).cloned().unwrap_or_default();
+        let kept = n.get(&b).cloned().unwrap_or_default();
+        probe.remove(&b);
+        if !out.kept.iter().any(|k| k.0 == b) {
+            out.kept.push((b.clone(), kept, wanted));
+        }
+        out.hold.get_or_insert(b);
+    }
+    if out.hold.is_none() {
+        // Nothing to blame (only a fixed share passes the overlay budget): hold anyway.
+        out.hold = heads.keys().next().cloned();
+    }
+}
+
+/// No config yet: leave out the bundles that add most, until it fits.
+fn leave_out(fit: &Fit<'_>, mut heads: Heads, mut out: Resolved) -> Resolved {
+    while !fit.fits(&heads) {
         let worst = heads
             .iter()
-            .filter(|(b, _)| pinned(b).is_none())
-            .map(|(b, h)| (excess(&heads, h, None), b.clone()))
+            .map(|(b, h)| (fit.excess(&heads, h, None), b.clone()))
             .max_by(|x, y| x.0.cmp(&y.0).then(y.1.cmp(&x.1)));
+        // None left: only a fixed share passes a budget, which leaving bundles out can't help.
         let Some((_, b)) = worst else {
-            if let Some((b, h)) = heads.first_key_value() {
-                out.hold = Some(b.clone());
-                out.kept.push((b.clone(), String::new(), h.clone()));
-            }
             break;
         };
         if let Some(h) = heads.remove(&b) {
             out.kept.push((b, String::new(), h));
         }
     }
-    finish(out, heads)
+    fit.finish(out, heads)
 }
 
 /// One edge carrying a bundle, as its build's overlay compaction sees it (bundles.md §5).
@@ -416,43 +445,6 @@ mod tests {
         let r = resolve(&b(16), &needed, &current, Some(&named), &sizes, &none);
         assert_eq!(r.hold.as_deref(), Some("a"));
         assert_eq!(r.kept, vec![("a".into(), "a2".into(), "a2".into())]);
-    }
-
-    #[test]
-    fn restore_pins_and_verdict_directories_must_fit_together() {
-        let current = BTreeMap::from([("rules".into(), "small".into())]);
-        let restore = BTreeMap::from([("rules".into(), "restored".into())]);
-        let needed = BTreeSet::from(["rules".into()]);
-        let sizes = BTreeMap::from([("small".into(), sz(4)), ("restored".into(), ovl(10, 4))]);
-        let mut budgets = b(16);
-        budgets.verdict_directories = 3 * MIB;
-        for named in [None, Some(&current)] {
-            let check = |budgets: &Budgets| {
-                resolve_with_restore(
-                    budgets,
-                    &needed,
-                    &current,
-                    named,
-                    &sizes,
-                    &BTreeMap::new(),
-                    Some(&restore),
-                )
-            };
-            let held = check(&budgets);
-            assert_eq!(held.hold.as_deref(), Some("rules"));
-            assert_eq!(held.heads, restore);
-            assert_eq!(held.total, 17 * MIB);
-            let mut exact = budgets.clone();
-            exact.bundle = held.total;
-            let fits = check(&exact);
-            assert!(fits.hold.is_none());
-            assert_eq!(fits.heads, restore);
-            exact.overlay -= 1;
-            let held = check(&exact);
-            assert_eq!(held.hold.as_deref(), Some("rules"));
-            assert_eq!(held.overlay, 4 * MIB);
-            assert_eq!(held.heads, restore);
-        }
     }
 
     #[test]

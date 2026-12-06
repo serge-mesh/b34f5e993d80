@@ -1614,7 +1614,6 @@ async fn rate_waits_do_not_use_up_the_validation_timeout() {
         cache: Arc::new(ChainCache::default()),
         limiter: Arc::new(Limiter::new(1)),
         anchors: Arc::new(w.anchors()),
-        generation: 0,
     };
     // Five chain requests (past.test's DNSKEY and DS, test.'s, the root's DNSKEY): four waits of
     // a minute. The answer was received two hours ago, inside its signatures' window.
@@ -1689,7 +1688,6 @@ async fn a_stale_fallback_answer_is_retried_for_ede_3_and_19() {
             cache: Arc::new(ChainCache::default()),
             limiter: Arc::new(Limiter::new(600)),
             anchors: Arc::new(w.anchors()),
-            generation: 0,
         };
         let v = validator::validate(
             &shared,
@@ -1797,9 +1795,8 @@ async fn a_batch_admitted_again_counts_once() {
             ..Default::default()
         })
         .collect();
-    let g = s.c.state.restore.generation();
-    let first = picket_core::dnssec::admit(&s.c.state, &recs, g).await.unwrap();
-    let again = picket_core::dnssec::admit(&s.c.state, &recs, g).await.unwrap();
+    let first = picket_core::dnssec::admit(&s.c.state, &recs).await.unwrap();
+    let again = picket_core::dnssec::admit(&s.c.state, &recs).await.unwrap();
     // The counts wait in the metric outbox for the analysis's flush.
     picket_core::metrics::outbox::flush(&s.c.state).await.unwrap();
     assert_eq!(
@@ -1816,29 +1813,6 @@ async fn a_batch_admitted_again_counts_once() {
     assert_eq!(s.sql::<i64>("SELECT count(*) FROM dnssec_admitted").await, 0);
 }
 
-/// Holds the first chain query until released.
-struct Gate {
-    world: Arc<World>,
-    entered: tokio::sync::Notify,
-    release: tokio::sync::Notify,
-    once: std::sync::atomic::AtomicBool,
-}
-
-#[async_trait::async_trait]
-impl picket_core::dnssec::validator::ChainResolver for Gate {
-    async fn query(
-        &self,
-        n: &hickory_proto::rr::Name,
-        t: RecordType,
-    ) -> Result<Vec<u8>, picket_core::dnssec::validator::ResolveError> {
-        if !self.once.swap(true, std::sync::atomic::Ordering::SeqCst) {
-            self.entered.notify_one();
-            self.release.notified().await;
-        }
-        Ok(self.world.answer(n, t))
-    }
-}
-
 /// The `lookup-exclude` bundle's feed is ingested at start; the sinkhole check needs it.
 async fn wait_lookup_exclude(s: &Setup) {
     assert!(
@@ -1850,120 +1824,6 @@ async fn wait_lookup_exclude(s: &Setup) {
                 > 0
         })
         .await
-    );
-}
-
-/// Restores this core's own export (everything queued goes, core.md §2).
-async fn restore_own_export(s: &Setup) {
-    let dir = s.c.dir.path().to_path_buf();
-    let doc =
-        s.c.state
-            .db
-            .read(move |c| picket_core::config::export::export(c, &dir))
-            .await
-            .unwrap();
-    picket_core::config::export::restore(&s.c.state, doc, None)
-        .await
-        .unwrap();
-}
-
-/// core.md §2 "the old state until it completes, then only the new one": a validation in flight
-/// when a restore commits stores nothing after it (no result, no alert).
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_validation_in_flight_stores_nothing_after_a_restore() {
-    let s = Setup::new(None).await;
-    let gate = Arc::new(Gate {
-        world: s.world.clone(),
-        entered: Default::default(),
-        release: Default::default(),
-        once: Default::default(),
-    });
-    s.c.state.dnssec.set_resolver(gate.clone());
-    s.post(s.logged(
-        "www.expired.test",
-        "A",
-        s.world.answer(&name("www.expired.test."), RecordType::A),
-        Timestamp::now(),
-    ))
-    .await;
-    picket_core::logs::analysis::drain(&s.c.state).await.unwrap();
-    let st = s.c.state.clone();
-    let task = tokio::spawn(async move { picket_core::dnssec::turn(&st).await.unwrap() });
-    tokio::time::timeout(Duration::from_secs(20), gate.entered.notified())
-        .await
-        .unwrap();
-    restore_own_export(&s).await;
-    assert_eq!(s.sql::<i64>("SELECT count(*) FROM dnssec_queue").await, 0);
-    gate.release.notify_one();
-    task.await.unwrap();
-    assert_eq!(
-        s.sql::<i64>("SELECT count(*) FROM dnssec_results").await,
-        0,
-        "no pre-restore result"
-    );
-    assert_eq!(
-        s.sql::<i64>("SELECT count(*) FROM alerts WHERE kind = 'dnssec_bogus'")
-            .await,
-        0,
-        "no pre-restore alert"
-    );
-}
-
-/// A cross-check resolver that holds its first query until released, then contradicts.
-struct GatedResolver {
-    entered: tokio::sync::Notify,
-    release: tokio::sync::Notify,
-}
-
-#[async_trait::async_trait]
-impl DnsServerClient for GatedResolver {
-    async fn query(&self, s: &DnsServer, query: &[u8], t: Duration) -> Result<Vec<u8>, DnsClientError> {
-        self.entered.notify_one();
-        self.release.notified().await;
-        let f = FakeResolver::default();
-        f.answers.lock().unwrap().insert(
-            "ads.example.com".into(),
-            (0, vec![Ipv4Addr::new(93, 184, 216, 34)], None, None),
-        );
-        f.query(s, query, t).await
-    }
-}
-
-/// The same for a cross-check in flight: no `upstream_disagrees` from before the restore.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_cross_check_in_flight_stores_nothing_after_a_restore() {
-    let (s, _f) = crosscheck_setup(true).await;
-    wait_lookup_exclude(&s).await;
-    let gate = Arc::new(GatedResolver {
-        entered: Default::default(),
-        release: Default::default(),
-    });
-    s.c.state.dnssec.group.set_client(gate.clone());
-    s.post(vec![s.q(
-        "ads.example.com",
-        "A",
-        "NOERROR",
-        "allow",
-        None,
-        &["0.0.0.0"],
-        json!({}),
-    )])
-    .await;
-    picket_core::logs::analysis::drain(&s.c.state).await.unwrap();
-    assert_eq!(s.sql::<i64>("SELECT count(*) FROM crosscheck_queue").await, 1);
-    let st = s.c.state.clone();
-    let task = tokio::spawn(async move { picket_core::dnssec::crosscheck::turn(&st).await.unwrap() });
-    tokio::time::timeout(Duration::from_secs(20), gate.entered.notified())
-        .await
-        .unwrap();
-    restore_own_export(&s).await;
-    gate.release.notify_one();
-    task.await.unwrap();
-    assert_eq!(
-        s.sql::<i64>("SELECT count(*) FROM alerts WHERE kind = 'upstream_disagrees'")
-            .await,
-        0,
-        "no pre-restore alert"
     );
 }
 
@@ -2006,105 +1866,6 @@ async fn validator_evidence_is_charged_to_the_shared_budget() {
 // ---------------------------------------------------------------------------------------------
 // Review round 2
 
-/// core.md §2: a validation in flight when a restore commits refills neither the crypto memo nor
-/// the chain cache the restore emptied (the new generation's work starts from nothing).
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_validation_in_flight_refills_no_cache_after_a_restore() {
-    let s = Setup::new(None).await;
-    let gate = Arc::new(Gate {
-        world: s.world.clone(),
-        entered: Default::default(),
-        release: Default::default(),
-        once: Default::default(),
-    });
-    s.c.state.dnssec.set_resolver(gate.clone());
-    let at = Timestamp::now();
-    let wire = s.world.answer(&name("www.test."), RecordType::A);
-    let records = s.logged("www.test", "A", wire, at);
-    let aid = records[1]["answer_id"].as_str().unwrap().to_string();
-    s.post(records).await;
-    picket_core::logs::analysis::drain(&s.c.state).await.unwrap();
-    let st = s.c.state.clone();
-    let task = tokio::spawn(async move { picket_core::dnssec::turn(&st).await.unwrap() });
-    tokio::time::timeout(Duration::from_secs(20), gate.entered.notified())
-        .await
-        .unwrap();
-    restore_own_export(&s).await;
-    gate.release.notify_one();
-    task.await.unwrap();
-    assert_eq!(s.sql::<i64>("SELECT count(*) FROM dnssec_results").await, 0);
-    assert!(
-        s.c.state.dnssec.memo.get(&aid, at.as_second() as u64).is_none(),
-        "a pre-restore validation refilled the crypto memo"
-    );
-    assert!(
-        s.c.state.dnssec.cache.is_empty(),
-        "a pre-restore validation refilled the chain cache ({} entries)",
-        s.c.state.dnssec.cache.len()
-    );
-}
-
-/// core.md §2, §6: records an edge sends after a restore commits are kept: the restore empties
-/// only the partitions' pre-restore records (meanwhile the edge's batches are answered 503 and
-/// wait in its spool), even when emptying them takes a retry.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn records_sent_after_a_restore_commits_are_kept() {
-    let s = Setup::new(None).await;
-    // Emptying metrics.db fails until the trigger goes, so the restore's clean-up is retried.
-    s.c.state
-        .metrics_db
-        .write(|db| {
-            db.execute_batch(
-                "INSERT OR IGNORE INTO series(name, labels_json) VALUES ('test_series', '{}');
-                 CREATE TRIGGER test_keep_series BEFORE DELETE ON series BEGIN SELECT RAISE(FAIL, 'test: metrics.db busy'); END;",
-            )?;
-            Ok::<_, anyhow::Error>(())
-        })
-        .await
-        .unwrap();
-    restore_own_export(&s).await;
-    assert!(
-        s.c.state.restore.logs_pending(),
-        "the clean-up waits for its retry"
-    );
-    let lines = vec![s.q(
-        "www.expired.test",
-        "A",
-        "SERVFAIL",
-        "servfail",
-        None,
-        &[],
-        json!({}),
-    )];
-    let r = s.edge.post_logs_once(&lines).await;
-    let acked = r.status() == 200;
-    if !acked {
-        assert_eq!(r.status(), 503, "{}", r.text().await.unwrap());
-    }
-    s.c.state
-        .metrics_db
-        .write(|db| {
-            db.execute_batch("DROP TRIGGER test_keep_series;")?;
-            Ok::<_, anyhow::Error>(())
-        })
-        .await
-        .unwrap();
-    assert!(
-        common::edge::eventually(|| async { !s.c.state.restore.logs_pending() }).await,
-        "the clean-up's retry ran"
-    );
-    if !acked {
-        // The edge sends the batch again from its spool.
-        s.post(lines).await;
-    }
-    picket_core::logs::analysis::drain(&s.c.state).await.unwrap();
-    assert_eq!(
-        s.sql::<i64>("SELECT count(*) FROM dnssec_queue").await,
-        1,
-        "the record sent after the restore was kept and analysed"
-    );
-}
-
 /// core.md §8, §10, README §2 Restarts: admission's and validation's counts go through the
 /// metric outbox in the transactions that admit and store, so a failed metrics write (or a stop
 /// between the two databases) loses none, and a batch admitted again adds none.
@@ -2137,8 +1898,7 @@ async fn dnssec_counts_survive_a_failed_metrics_write() {
         })
         .await
         .unwrap();
-    let g = s.c.state.restore.generation();
-    let first = picket_core::dnssec::admit(&s.c.state, std::slice::from_ref(&rec), g)
+    let first = picket_core::dnssec::admit(&s.c.state, std::slice::from_ref(&rec))
         .await
         .unwrap();
     assert_eq!(s.sql::<i64>("SELECT count(*) FROM dnssec_admitted").await, 1);
@@ -2152,7 +1912,7 @@ async fn dnssec_counts_survive_a_failed_metrics_write() {
         })
         .await
         .unwrap();
-    let again = picket_core::dnssec::admit(&s.c.state, &[rec], g).await.unwrap();
+    let again = picket_core::dnssec::admit(&s.c.state, &[rec]).await.unwrap();
     picket_core::metrics::outbox::flush(&s.c.state).await.unwrap();
     assert_eq!(
         s.metric("dnssec_answers", &[]).await,
@@ -2326,138 +2086,6 @@ async fn results_are_stored_as_validations_end() {
 
 // ---------------------------------------------------------------------------------------------
 // Final check (wave 5 part C, round 3)
-
-/// core.md §2 "the old state until it completes, then only the new one"; core.md §6 (ack once
-/// durable): a log batch admitted before a restore commits, whose partition write reaches the log
-/// writer only after the commit, isn't stored (and acked) just to be emptied with the
-/// pre-restore records: it is refused (`503`, the edge retries), and its retry once the old
-/// partitions are gone is kept.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_batch_crossing_a_restore_is_refused_not_acked_then_emptied() {
-    let s = Setup::new(None).await;
-    s.post(vec![s.q(
-        "seed.example",
-        "A",
-        "SERVFAIL",
-        "servfail",
-        None,
-        &[],
-        json!({}),
-    )])
-    .await;
-    let writer = s.c.state.logs.writer().clone();
-    let store = writer.store().clone();
-    let hour = tokio::task::spawn_blocking(move || store.list())
-        .await
-        .unwrap()
-        .unwrap()[0]
-        .0;
-    // The log writer busy while the batch passes ingest's early check.
-    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
-    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
-    let held = tokio::spawn(async move {
-        writer
-            .with_partition(hour, move |_| {
-                #[expect(clippy::let_underscore_must_use, reason = "test synchronization channel where peer may already have exited")]
-                let _ = entered_tx.send(());
-                #[expect(clippy::let_underscore_must_use, reason = "test synchronization channel where peer may already have exited")]
-                let _ = release_rx.recv();
-                Ok(())
-            })
-            .await
-            .unwrap();
-    });
-    entered_rx.await.unwrap();
-    let mut q = s.q(
-        "crossing.example",
-        "A",
-        "SERVFAIL",
-        "servfail",
-        None,
-        &[],
-        json!({}),
-    );
-    q["boot"] = json!("race-boot");
-    let body = common::edge::gzip(format!("{q}\n").as_bytes());
-    let post = |body: Vec<u8>| {
-        let http = s.edge.http.clone();
-        let url = s.edge.url("/v1/logs");
-        async move {
-            let r = http
-                .post(url)
-                .header("Content-Type", "application/jsonl")
-                .header("Content-Encoding", "gzip")
-                .body(body)
-                .send()
-                .await
-                .unwrap();
-            let status = r.status();
-            (status, r.text().await.unwrap())
-        }
-    };
-    let posted = tokio::spawn(post(body.clone()));
-    assert!(
-        common::edge::eventually(|| async {
-            s.sql::<i64>("SELECT count(*) FROM edge_boots WHERE boot = 'race-boot'")
-                .await
-                == 1
-        })
-        .await,
-        "the batch reached ingest"
-    );
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    let state = s.c.state.clone();
-    let generation = state.restore.generation();
-    let restored = tokio::spawn(async move {
-        let dir = state.data_dir.clone();
-        let doc = state
-            .db
-            .read(move |c| picket_core::config::export::export(c, &dir))
-            .await
-            .unwrap();
-        picket_core::config::export::restore(&state, doc, None)
-            .await
-            .unwrap();
-    });
-    assert!(
-        common::edge::eventually(|| async { s.c.state.restore.generation() != generation }).await,
-        "the restore committed while the batch waits for the log writer"
-    );
-    release_tx.send(()).unwrap();
-    held.await.unwrap();
-    let (status, text) = posted.await.unwrap();
-    restored.await.unwrap();
-    assert_eq!(status, 503, "{text}");
-    assert!(!s.c.state.restore.logs_pending());
-    let kept = || async {
-        let writer = s.c.state.logs.writer().clone();
-        writer
-            .with_partition(hour, |p| {
-                Ok(p.conn.query_row(
-                    "SELECT count(*) FROM events WHERE qname = 'crossing.example'",
-                    [],
-                    |r| r.get::<_, i64>(0),
-                )?)
-            })
-            .await
-            .unwrap()
-            .unwrap_or(0)
-    };
-    assert_eq!(kept().await, 0);
-    // The edge's retry, after the old partitions are gone, is stored and kept. Resent while core
-    // answers 503 (a partition busy past its busy_timeout under load), as the edge resends and
-    // `FakeEdge::post_logs` does, for up to LOG_RETRY_FOR.
-    let end = tokio::time::Instant::now() + common::edge::LOG_RETRY_FOR;
-    let (status, text) = loop {
-        let (status, text) = post(body.clone()).await;
-        if status != 503 || tokio::time::Instant::now() > end {
-            break (status, text);
-        }
-        tokio::time::sleep(Duration::from_millis(200)).await;
-    };
-    assert_eq!(status, 200, "{text}");
-    assert_eq!(kept().await, 1);
-}
 
 /// README §2 Clocks, core.md §8 cross-check "each (qname, qtype) is checked once per
 /// `crosscheck.dedupe_window`": an item admitted before the wall clock is synchronised isn't

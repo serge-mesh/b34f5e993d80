@@ -41,5 +41,7 @@ change that must keep their data can add what it needs then.
 
 - A schema change edits `CORE_SQL` or `METRICS_SQL` and bumps the version. A data directory
   from before it is refused; it is replaced by `picket-core init` and a configuration export
-  restored into it (`PUT config/export`).
+  restored into it (`PUT config/export`). (Since decision record 0240 there is no configuration
+  export to restore until #82's portable configuration lands; an instance backup restores only into
+  a release of its own schema version.)
 - Log partitions keep their own schema and were already never migrated; unchanged.

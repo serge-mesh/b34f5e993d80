@@ -53,6 +53,7 @@ pub mod compile;
 pub mod guard;
 pub mod ipfold;
 pub mod keyset;
+pub mod publication;
 pub mod retention;
 pub mod side_index;
 pub mod source;
@@ -104,8 +105,6 @@ pub enum BuildEvent {
     },
     /// The build failed; the previous version stays and a retry is scheduled.
     Failed { bundle: String, error: String },
-    /// A config restore ended the build without a commit; the bundle builds again.
-    Restarted { bundle: String },
     /// The bundle was deleted and its compiled state retired.
     Retired { bundle: String },
     /// The build found nothing to do (its feeds' runs, definition and state are those of its
@@ -118,7 +117,6 @@ impl BuildEvent {
         match self {
             Self::Built { bundle, .. }
             | Self::Failed { bundle, .. }
-            | Self::Restarted { bundle }
             | Self::Retired { bundle }
             | Self::UpToDate { bundle } => bundle,
         }
@@ -157,6 +155,8 @@ pub struct Pending {
 #[derive(Default)]
 pub struct Compiler {
     inner: Mutex<Inner>,
+    /// What publishes a committed build ([`publication`]), set at start.
+    publication: std::sync::RwLock<Option<Arc<dyn publication::Publication>>>,
     /// A fixed `issued_at` / `created_at` (tests of byte-identical output).
     fixed_time: Mutex<Option<String>>,
     /// Rows per step of urlfilter's exact filing, when not the default (tests of paging).
@@ -175,8 +175,8 @@ pub struct Compiler {
     dry_runs_paused: std::sync::atomic::AtomicBool,
     /// Per bundle, the lock one tiering dry-run step holds ([`tier::DryRunJob`]).
     dry_run_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
-    /// Awaited inside the next build's commit, right before its write (tests: a config restore
-    /// that commits after the build's step checked the restore generation, core.md §2).
+    /// Awaited inside the next build's commit, right before its write (tests: a bundle deleted
+    /// after the build's step read it).
     commit_pause: Mutex<Option<futures_util::future::BoxFuture<'static, ()>>>,
     /// Awaited by the next [`tier::submit_dry_runs`] right before it registers a due proposal
     /// (tests: a pause set while it is suspended there).
@@ -283,6 +283,22 @@ impl Compiler {
                 },
             })
             .unwrap_or_default()
+    }
+
+    /// Gives the compiler what publishes its committed builds ([`publication`]): core's at
+    /// start; tests may watch them instead.
+    pub fn set_publication(&self, p: Arc<dyn publication::Publication>) {
+        *self
+            .publication
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(p);
+    }
+
+    pub(crate) fn publication(&self) -> Option<Arc<dyn publication::Publication>> {
+        self.publication
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     /// Awaits `pause` inside the next build's commit, right before its write (tests).
@@ -542,23 +558,6 @@ impl Drop for RunGuard {
         }
         state.compiler.touch();
     }
-}
-
-/// Asks for a build of `bundle` after one that a config restore ended (it runs once that build's
-/// mark is cleared, core.md §2).
-pub(crate) fn rebuild_after_restore(state: &SharedState, bundle: &str) {
-    state.compiler.announce(BuildEvent::Restarted {
-        bundle: bundle.to_string(),
-    });
-    state.compiler.request(
-        state,
-        bundle,
-        Request {
-            reasons: ["config restore".to_string()].into(),
-            ..Request::default()
-        },
-        Priority::P0,
-    );
 }
 
 /// Records a failed build: the previous version stays, `bundle_build_failed` is raised, the work

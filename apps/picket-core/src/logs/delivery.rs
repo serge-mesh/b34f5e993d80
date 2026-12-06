@@ -10,7 +10,6 @@ use tokio::sync::mpsc;
 
 use super::partition::Partition;
 use super::writer::LogWriter;
-use crate::lookups::ingest::Stale;
 use crate::state::AppState;
 
 // Up to four waiting batches plus the one worker's current batch. Each wire batch
@@ -26,7 +25,6 @@ struct Authority {
     core: crate::db::Db,
     edge: String,
     key: String,
-    stale: Stale,
 }
 
 struct Batch {
@@ -60,14 +58,7 @@ impl Deliveries {
     }
 
     /// Returns the number shed at admission. The worker accounts for later failures.
-    pub(super) fn enqueue(
-        &self,
-        state: &AppState,
-        edge: &str,
-        key: &str,
-        mut hours: Hours,
-        stale: &Stale,
-    ) -> usize {
+    pub(super) fn enqueue(&self, state: &AppState, edge: &str, key: &str, mut hours: Hours) -> usize {
         if hours.is_empty() {
             return 0;
         }
@@ -80,7 +71,6 @@ impl Deliveries {
                 core: state.db.clone(),
                 edge: edge.to_owned(),
                 key: key.to_owned(),
-                stale: Arc::clone(stale),
             }),
             hours,
             metrics: state.metrics.clone(),
@@ -156,9 +146,6 @@ impl Batch {
         for (hour, rows) in self.hours {
             let mut rows = rows.into_iter();
             while rows.len() > 0 {
-                if (self.auth.stale)() {
-                    return;
-                }
                 let chunk: Vec<_> = rows.by_ref().take(CHUNK).collect();
                 let count = chunk.len();
                 let auth = self.auth.clone();
@@ -179,16 +166,13 @@ impl Batch {
                 Timestamp::now().as_millisecond(),
                 dropped as f64,
             )];
-            let auth = self.auth;
-            self.metrics
-                .count_if(&self.metrics_db, items, Some(Arc::new(move || !(auth.stale)())))
-                .await;
+            self.metrics.count(&self.metrics_db, items).await;
         }
     }
 }
 
 fn attach(p: &mut Partition, auth: &Authority, rows: &[DeliveryRecord]) -> anyhow::Result<()> {
-    if (auth.stale)() || !p.has_column("events", "trace_json") {
+    if !p.has_column("events", "trace_json") {
         return Ok(());
     }
     let tx = p.conn.transaction()?;
@@ -220,7 +204,7 @@ fn attach(p: &mut Partition, auth: &Authority, rows: &[DeliveryRecord]) -> anyho
         rusqlite::Connection::open_with_flags(auth.core.path(), rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
     core.busy_timeout(Duration::from_millis(5))?;
     let authority = core.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    if !(auth.stale)() && crate::edges::status::key_holds(&authority, &auth.edge, &auth.key)? {
+    if crate::edges::status::key_holds(&authority, &auth.edge, &auth.key)? {
         tx.commit()?;
     }
     Ok(())

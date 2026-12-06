@@ -31,7 +31,7 @@ export const SETTINGS_TABS = [
   { id: "dnssec", label: "Audits" },
   { id: "feeds", label: "Downloads and lookups" },
   { id: "edges", label: "Edges" },
-  { id: "export", label: "Backup and restore" },
+  { id: "export", label: "Backup and recovery" },
 ] as const;
 
 export type SettingsTab = (typeof SETTINGS_TABS)[number]["id"];

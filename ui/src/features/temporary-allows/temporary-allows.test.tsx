@@ -302,7 +302,7 @@ describe("temporary allows past their first page: only the first page is read ag
         await user.click(screen.getByRole("button", { name: "Load more" }));
         await within(table).findByText("second.example", undefined, T);
         await act(() => router.navigate({ to: "/settings" }));
-        await screen.findByRole("tab", { name: "Backup and restore" }, T);
+        await screen.findByRole("tab", { name: "Backup and recovery" }, T);
         act(() => void queryClient.invalidateQueries({ queryKey: qk.tempAllows, refetchType: "none" }));
         const n = active(calls).length;
         await act(() => vi.advanceTimersByTimeAsync(61_000));
@@ -430,7 +430,7 @@ describe("temporary allows: core's events, the revoked state, and who an allow i
     return typeof v === "function" ? (v as (x: unknown) => unknown)(query) : v;
   }
 
-  describe("P3: live events (temp_allow, dnssec, restore) and what still polls", () => {
+  describe("live temp_allow events, and what still polls", () => {
 
     it("shows a revoke's acknowledgement when core's temp_allow event arrives, with no polling while the socket is open", async () => {
       let acked = false;

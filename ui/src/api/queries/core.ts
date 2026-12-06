@@ -58,7 +58,7 @@ export function fetchSettings(signal?: AbortSignal) {
  * read, which the refusal then says.
  */
 export async function downloadCap(qc: QueryClient): Promise<DownloadCap> {
-  // A restore or reconnect cancels reads in flight (api/events.ts invalidateAll): asked again.
+  // A recovery or reconnect cancels reads in flight (api/events.ts invalidateAll): asked again.
   for (let attempt = 0; attempt < 3; attempt++) {
     try {
       const s = await qc.query({ queryKey: qk.settings, queryFn: ({ signal }) => fetchSettings(signal), staleTime: 0, retry: false });
@@ -79,7 +79,7 @@ export const SETTINGS_CHANGED = "settings_changed";
 
 /**
  * A settings save core refused because the settings are no longer the ones the form was edited
- * from (`409 settings_changed`: another tab, another admin, a restore). Nothing was changed.
+ * from (`409 settings_changed`: another tab, another admin). Nothing was changed.
  * `current` is the settings view read right after, null when it couldn't be read.
  */
 export class StaleSettings extends Error {

@@ -3,7 +3,6 @@
 
 pub mod applies;
 pub mod credentials;
-pub mod export;
 pub mod feed_live;
 pub mod journal;
 pub mod layers;
@@ -437,7 +436,7 @@ impl ConfigStore {
     }
 
     /// Runs `f` in a config transaction and publishes the change (feeds core adds or removes
-    /// itself: a listing's new provider feeds, a restore). `f` journals what it changes.
+    /// itself: a listing's new provider feeds). `f` journals what it changes.
     pub async fn change<T: Send + 'static>(
         &self,
         f: impl FnOnce(&rusqlite::Transaction<'_>) -> CoreResult<T> + Send + 'static,
@@ -469,37 +468,6 @@ impl ConfigStore {
                 tx.commit()?;
                 if changed(&out) {
                     p.publish(c, None);
-                }
-                Ok::<_, CoreError>(out)
-            })
-            .await
-    }
-
-    /// Replaces the whole configuration in one transaction (the config restore, core.md §2):
-    /// `f` gets the secrets key to seal the values the document carries; `after` runs on the
-    /// writer right after the commit, before the new settings and generation are published.
-    pub async fn replace_all<T: Send + 'static>(
-        &self,
-        f: impl FnOnce(&rusqlite::Transaction<'_>, Option<&SecretsKey>) -> CoreResult<T> + Send + 'static,
-        after: impl FnOnce(&T) + Send + 'static,
-    ) -> CoreResult<T> {
-        let key = self.secrets_key.clone();
-        let p = self.publisher();
-        self.db
-            .write(move |c| {
-                let tx = c.transaction()?;
-                let out = f(&tx, key.as_deref())?;
-                tx.commit()?;
-                after(&out);
-                // The commit stands whatever happens next: it is published (the shared
-                // references read again, or failing closed) even when the settings can't be read.
-                let settings = crate::settings::load(c);
-                let failed = settings.as_ref().err().map(|e| format!("{e:#}"));
-                p.publish_read(c, Some(settings));
-                if let Some(e) = failed {
-                    return Err(CoreError::Other(anyhow::anyhow!(
-                        "the change was committed, but its settings couldn't be read back ({e}); core stops what depends on them until they are"
-                    )));
                 }
                 Ok::<_, CoreError>(out)
             })

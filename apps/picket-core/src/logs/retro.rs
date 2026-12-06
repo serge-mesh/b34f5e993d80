@@ -912,19 +912,18 @@ struct Commit {
 
 pub(super) struct RetroScan;
 impl crate::queues::scan::Scan for RetroScan {
-    type Cursor = (u64, Timestamp, Arc<Model>);
+    type Cursor = (Timestamp, Arc<Model>);
     type Output = StepOutcome;
     fn step(
         st: &crate::state::SharedState,
-        (generation, hour, model): Self::Cursor,
+        (hour, model): Self::Cursor,
     ) -> crate::scheduler::BoxFuture<'_, anyhow::Result<StepOutcome>> {
-        Box::pin(step_in(st, generation, hour, model))
+        Box::pin(step(st, hour, model))
     }
 }
 
 /// Waits until the selected partition has committed this feed run.
 pub async fn wait_for_run(state: &AppState, hour: Timestamp, run: i64) -> anyhow::Result<()> {
-    let generation = state.restore.generation();
     let mut signal = state.analysis.progress.subscribe();
     loop {
         let key = hour_key(&hour);
@@ -932,10 +931,6 @@ pub async fn wait_for_run(state: &AppState, hour: Timestamp, run: i64) -> anyhow
             .db
             .read(move |c| Ok::<_, anyhow::Error>(progress_get(c, &key)?.run))
             .await?;
-        anyhow::ensure!(
-            state.restore.is_current(generation),
-            "scan superseded by a restore"
-        );
         if cursor >= run {
             return Ok(());
         }
@@ -949,23 +944,11 @@ pub async fn wait_for_run(state: &AppState, hour: Timestamp, run: i64) -> anyhow
 /// Runs one bounded piece of the retro work due on partition `hour` (see the module docs): its
 /// close or late records first, then the next run. Holds the partition's retro lock.
 pub async fn step(state: &AppState, hour: Timestamp, model: Arc<Model>) -> anyhow::Result<StepOutcome> {
-    step_in(state, state.restore.generation(), hour, model).await
-}
-
-async fn step_in(
-    state: &AppState,
-    generation: u64,
-    hour: Timestamp,
-    model: Arc<Model>,
-) -> anyhow::Result<StepOutcome> {
     let an = state.analysis.clone();
     let lock = an.retro_lock(hour);
     let _g = lock.lock().await;
     let now = state.clock.now();
-    if picket_api::time::saturating_add(hour, SignedDuration::from_hours(1) + CLOSE_GRACE) > now
-        || state.restore.logs_pending()
-        || !state.restore.is_current(generation)
-    {
+    if picket_api::time::saturating_add(hour, SignedDuration::from_hours(1) + CLOSE_GRACE) > now {
         return Ok(StepOutcome::default());
     }
     let hk = hour_key(&hour);
@@ -1082,17 +1065,14 @@ async fn step_in(
         next.seen = stopped_at.unwrap_or(seen);
         let close_now = !prog.closed && !full;
         let hits = commit.tally.hits;
-        let committed = commit_step(
-            state, generation, &hk, &prog, next, close_now, hour, model, commit,
-        )
-        .await?;
+        let committed = commit_step(state, &hk, &prog, next, close_now, hour, model, commit).await?;
         return Ok(StepOutcome {
             hits: if committed { hits } else { 0 },
             more: true,
         });
     }
     // 2. The next run after the hour's progress.
-    run_step(state, generation, hour, &hk, prog, oldest, model).await
+    run_step(state, hour, &hk, prog, oldest, model).await
 }
 
 /// Commits a step: alert effects, metrics and the new progress in one core.db transaction,
@@ -1103,7 +1083,6 @@ async fn step_in(
 )]
 async fn commit_step(
     state: &AppState,
-    generation: u64,
     hk: &str,
     read: &Progress,
     mut next: Progress,
@@ -1116,7 +1095,6 @@ async fn commit_step(
         anyhow::bail!("stopped before the retro effects (test)");
     }
     let alerts = state.alerts.clone();
-    let gate = state.restore.clone();
     let an = state.analysis.clone();
     let clock = state.clock.clone();
     let hk = hk.to_string();
@@ -1125,9 +1103,6 @@ async fn commit_step(
     let done = state
         .db
         .write(move |c| {
-            if !gate.is_current(generation) {
-                return Ok(None);
-            }
             let tx = c.transaction()?;
             if progress_get(&tx, &hk)? != read {
                 return Ok(None);
@@ -1171,7 +1146,7 @@ async fn commit_step(
     let Some((ch, new)) = done else { return Ok(false) };
     state.alerts.announce(ch);
     for (id, rule) in new {
-        if let Err(e) = super::evidence::start_since(state, generation, id, rule).await {
+        if let Err(e) = super::evidence::start(state, id, rule).await {
             tracing::warn!(error = %format!("{e:#}"), alert = id, "evidence capture failed to start");
         }
     }
@@ -1269,7 +1244,6 @@ fn apply_hits_in(
 /// One step of matching the next run after `prog.run` against closed partition `hour`.
 async fn run_step(
     state: &AppState,
-    generation: u64,
     hour: Timestamp,
     hk: &str,
     prog: Progress,
@@ -1297,7 +1271,7 @@ async fn run_step(
             drop_values: prog.phase.is_some(),
             ..Default::default()
         };
-        commit_step(state, generation, hk, &prog, next, false, hour, model, commit).await?;
+        commit_step(state, hk, &prog, next, false, hour, model, commit).await?;
         return Ok(StepOutcome { hits: 0, more: true });
     }
     let matcher = run_matcher(state, &run).await?;
@@ -1315,7 +1289,7 @@ async fn run_step(
     if !matcher.adds {
         let next = finish(prog.clone(), run.id);
         commit.drop_values = prog.phase.is_some();
-        commit_step(state, generation, hk, &prog, next, false, hour, model, commit).await?;
+        commit_step(state, hk, &prog, next, false, hour, model, commit).await?;
         return Ok(StepOutcome { hits: 0, more: true });
     }
     if matcher.patterns_left_out > 0 && prog.phase.is_none() {
@@ -1438,7 +1412,7 @@ async fn run_step(
                     }
                 }
             }
-            commit_step(state, generation, hk, &prog, next, false, hour, model, commit).await?;
+            commit_step(state, hk, &prog, next, false, hour, model, commit).await?;
             Ok(StepOutcome { hits: 0, more: true })
         }
         _ => {
@@ -1529,7 +1503,7 @@ async fn run_step(
                 commit.drop_values = true;
             }
             let hits = commit.tally.hits;
-            let ok = commit_step(state, generation, hk, &prog, next, false, hour, model, commit).await?;
+            let ok = commit_step(state, hk, &prog, next, false, hour, model, commit).await?;
             Ok(StepOutcome {
                 hits: if ok { hits } else { 0 },
                 more: true,

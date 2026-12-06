@@ -164,20 +164,6 @@ impl Receipts {
         }
     }
 
-    /// A restore deletes all queued work. The restore writer calls this immediately after commit.
-    pub(crate) fn restored(&self) {
-        let pending = std::mem::take(&mut *self.observers.lock().unwrap_or_else(|e| e.into_inner()));
-        for row in pending.into_values() {
-            for waiter in row.into_values() {
-                #[expect(
-                    clippy::let_underscore_must_use,
-                    reason = "best-effort channel send; receiver may have dropped"
-                )]
-                let _ = waiter.tx.send(Completion::Superseded);
-            }
-        }
-    }
-
     /// Read all fallible decisions on the writer before committing the changes they accompany.
     pub(super) fn obsolete(
         &self,

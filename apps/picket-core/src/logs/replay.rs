@@ -945,7 +945,7 @@ impl ReplayCaches {
         (self.hits.load(Relaxed), self.misses.load(Relaxed))
     }
 
-    /// Forgets everything (after a restore or in tests).
+    /// Forgets everything (tests).
     pub fn clear(&self) {
         if let Ok(mut m) = self.configs.lock() {
             m.clear();

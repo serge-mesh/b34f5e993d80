@@ -119,11 +119,12 @@ shows up in the UI after this step without UI code.
   queue;
   `lanca` (a root `rotated`, naming the `previous` root it replaced) the
   settings and the identity; `lanca_served` (what a managed listener serves may have changed,
-  sessions starting and ending included) the settings; `restore` everything, in every tab (as a reconnect or `lagged` does), once per restore
-  `generation` in the tab that restored (its answer carries it too, core 07acc1c), dropping
-  closed editors' cached files and resetting an open editor from a file read (a restored file
-  keeps the export's save time); in the tab whose answer came first, `feed_run` events before the
-  restore's own event (core sends them ahead of it) aren't placed. Temporary allows, DNSSEC results
+  sessions starting and ending included) the settings. An instance recovery sends no event: it
+  restarts core, and a page that finds another `dataset` in core's identity when its socket opens
+  again reads everything (as a reconnect or `lagged` does), drops closed editors' cached files,
+  resets an open editor from a file read (a recovered file keeps the backup's save time), and
+  sends its changes with the dataset it loaded with, which core refuses (decision record 0240).
+  Temporary allows, DNSSEC results
   and the DNSSEC queue poll (60 s) only while the event socket is down, and with a bundle's build
   status and core's identity read once more when it first opens (`READ_ON_OPEN`: a read answered
   before core subscribed the socket can miss an event). Each time the socket opens, core's

@@ -12,7 +12,7 @@ import { ErrorState, LoadingState, RefetchError } from "@/components/patterns/st
 import { Mono, SafeText } from "@/components/patterns/text";
 import { Button } from "@/components/ui/button";
 import { ApiError, errorMessage } from "@/api/errors";
-import { beforeRestoreEvent, feedRunsOf, useUiEvent } from "@/api/events";
+import { feedRunsOf, useUiEvent } from "@/api/events";
 import { client, request, unwrap } from "@/api/http";
 import { nextOrder } from "@/api/order";
 import { qk } from "@/api/queries";
@@ -58,11 +58,11 @@ interface EditorHandlers {
   onIdle: (st: FeedStatus, items: RunRow[]) => void;
   onJob: (j: JobEvent, seen: number) => void;
   checkMoved: (fresh?: FeedFile | null, ours?: boolean) => void;
-  onRestored: (reread: boolean) => void;
+  onReplaced: (reread: boolean) => void;
 }
 
-const RESTORE_DISCARDED = "A restore replaced the file before this save's run: the save was discarded.";
-const RESTORE_UNCHECKED = "A restore replaced the file before this save's run, and the file couldn't be read to check whether the save survived: reload it to see.";
+const REPLACED_DISCARDED = "An instance recovery replaced the file before this save's run: the save was discarded.";
+const REPLACED_UNCHECKED = "An instance recovery replaced the file before this save's run, and the file couldn't be read to check whether the save survived: reload it to see.";
 
 export function ManualFileEditor({ feed, line }: { feed: FeedDef; line: Line }) {
   const id = feed.id ?? "";
@@ -136,9 +136,9 @@ function ManualFileEditorInner({ feed, line, latest, reload }: { feed: FeedDef; 
   const reloadingRef = React.useRef(false);
   /** The line moved while a reload ran: it is checked again after it. */
   const recheck = React.useRef(false);
-  /** The wait a restore found (a save waiting for its run): the file read after the restore decides it (`endRestoredWait`). */
-  const restoredWait = React.useRef<Waiting | null>(null);
-  /** The file the page held when a restore came (shown or not yet): what the restore replaced, never placed (`onFile`). */
+  /** The wait a recovery found (a save waiting for its run): the file read after the recovery decides it (`endReplacedWait`). */
+  const replacedWait = React.useRef<Waiting | null>(null);
+  /** The file the page held when a recovery came (shown or not yet): what the recovery replaced, never placed (`onFile`). */
   const replacedFile = React.useRef<FeedFile | null | undefined>(undefined);
   /** Polls at once while a save waits (a job of the feed ended, or its end may have been missed). */
   const pollNow = React.useRef<(() => void) | null>(null);
@@ -155,7 +155,7 @@ function ManualFileEditorInner({ feed, line, latest, reload }: { feed: FeedDef; 
     } catch {
       return null;
     }
-    // Read before a restore: runs it deleted, of saves later than the restored file's.
+    // Read before a recovery: runs it deleted, of saves later than the recovered file's.
     if (line.era !== era) return null;
     // A write of the page in flight may make runs of a save whose time the page doesn't know yet.
     if (!placeable(line)) return null;
@@ -223,38 +223,38 @@ function ManualFileEditorInner({ feed, line, latest, reload }: { feed: FeedDef; 
     } else void doReload(ours ? "ours" : "elsewhere");
   };
   /**
-   * The file read after a restore that found a save waiting for its run (`restoredWait`), if that
-   * wait still runs: unless the file is that save (made after the restore), the restore discarded
+   * The file read after a recovery that found a save waiting for its run (`replacedWait`), if that
+   * wait still runs: unless the file is that save (made after the recovery), the recovery discarded
    * the save, and no run of it comes. `fresh`: undefined when the file couldn't be read: then the
    * page can't tell, says so, and stops waiting (a run of the save, if it stood, isn't shown).
    */
-  const endRestoredWait = (fresh: FeedFile | null | undefined) => {
-    const w = restoredWait.current;
-    restoredWait.current = null;
+  const endReplacedWait = (fresh: FeedFile | null | undefined) => {
+    const w = replacedWait.current;
+    replacedWait.current = null;
     if (!w || w !== waitingRef.current) return;
-    if (fresh === undefined) finish(null, RESTORE_UNCHECKED);
-    else if (!(fresh && fresh.version === w.version && timeOrder(fresh.saved_at, w.at) === 0)) finish(null, RESTORE_DISCARDED);
+    if (fresh === undefined) finish(null, REPLACED_UNCHECKED);
+    else if (!(fresh && fresh.version === w.version && timeOrder(fresh.saved_at, w.at) === 0)) finish(null, REPLACED_DISCARDED);
   };
   /**
-   * Reads the file and takes it; `auto` when the line moved (not the Reload button), `restored`
-   * after a restore: the line forgot its saves (manual-line.ts `restored`) and takes this file's,
+   * Reads the file and takes it; `auto` when the line moved (not the Reload button), `replaced`
+   * after a recovery: the line forgot its saves (manual-line.ts `replaced`) and takes this file's,
    * whatever its save time; a text not based on it is replaced when clean, else the banner says the
-   * file changed (a save would be refused). A restore while a reload is out sends its read again
-   * (FeedDetail `rereadFileOut`): that reload gets the restored file and takes it as `restored`.
+   * file changed (a save would be refused). A recovery while a reload is out sends its read again
+   * (FeedDetail `rereadFileOut`): that reload gets the recovered file and takes it as `replaced`.
    */
-  const doReload = async (auto?: "ours" | "elsewhere" | "restored"): Promise<boolean> => {
+  const doReload = async (auto?: "ours" | "elsewhere" | "replaced"): Promise<boolean> => {
     if (reloadingRef.current) return false;
     reloadingRef.current = true;
     setReloading(true);
     const doc = editor.current?.doc();
     const era = line.era;
     try {
-      // The read is placed as any (onFile, as the query's data changes). After a restore, a read
-      // still out is the restored file's (rereadFileOut): it is joined, not sent again.
-      const fresh = await reload(auto === "restored");
-      if (auto === "restored" || line.era !== era) {
+      // The read is placed as any (onFile, as the query's data changes). After a recovery, a read
+      // still out is the recovered file's (rereadFileOut): it is joined, not sent again.
+      const fresh = await reload(auto === "replaced");
+      if (auto === "replaced" || line.era !== era) {
         learn(line, saveOf(fresh));
-        endRestoredWait(fresh);
+        endReplacedWait(fresh);
         const b = baseRef.current;
         if ((b?.version ?? null) === (fresh?.version ?? null) && (b?.saved_at ?? null) === (fresh?.saved_at ?? null)) return true;
         if (dirtyRef.current || (editor.current && doc && editor.current.doc() !== doc)) {
@@ -262,7 +262,7 @@ function ManualFileEditorInner({ feed, line, latest, reload }: { feed: FeedDef; 
           return false;
         }
         adopt(fresh);
-        setSaid({ tone: "info", text: "A restore replaced the file: reloaded." });
+        setSaid({ tone: "info", text: "An instance recovery replaced the file: reloaded." });
         return true;
       }
       // Applies only to the text it started from: text typed meanwhile stays, and the page says
@@ -277,7 +277,7 @@ function ManualFileEditorInner({ feed, line, latest, reload }: { feed: FeedDef; 
       return true;
     } catch (e) {
       setSaid({ tone: "failed", text: `The file was not reloaded: ${errorMessage(e)}` });
-      if (auto === "restored" || line.era !== era) endRestoredWait(undefined);
+      if (auto === "replaced" || line.era !== era) endReplacedWait(undefined);
       // The file moved and couldn't be read: the text stays, and the banner offers Reload.
       if (auto && line.newest && movedPast(line, baseRef.current?.saved_at)) showBanner(line.newest);
       return false;
@@ -308,7 +308,7 @@ function ManualFileEditorInner({ feed, line, latest, reload }: { feed: FeedDef; 
   };
   /**
    * The file the editor opened on, then each read of it (an inline Retry, a reload). One the page
-   * held when a restore came is what the restore replaced (a save it overtook, a read that landed
+   * held when a recovery came is what the recovery replaced (a save it overtook, a read that landed
    * just before it): its save isn't placed (reads still out then are sent again: FeedDetail).
    */
   const onFile = (f: FeedFile | null) => {
@@ -348,8 +348,8 @@ function ManualFileEditorInner({ feed, line, latest, reload }: { feed: FeedDef; 
    */
   const onIdle = (st: FeedStatus, items: RunRow[]) => {
     const w = waitingRef.current;
-    // After a restore, the file read after it decides first (endRestoredWait).
-    if (!w || w === restoredWait.current) return;
+    // After a recovery, the file read after it decides first (endReplacedWait).
+    if (!w || w === replacedWait.current) return;
     if (!st.enabled) {
       finish(null, DISABLED_NOTICE);
       return;
@@ -371,18 +371,18 @@ function ManualFileEditorInner({ feed, line, latest, reload }: { feed: FeedDef; 
     setRunning(j.phase === "start");
     if (j.phase === "end") pollNow.current?.();
   };
-  /** A restore: the file is read again and taken as it is; a save waiting for its run waits for that read (endRestoredWait). */
-  const onRestored = (reread: boolean) => {
-    restoredWait.current = waitingRef.current;
+  /** A recovery: the file is read again and taken as it is; a save waiting for its run waits for that read (endReplacedWait). */
+  const onReplaced = (reread: boolean) => {
+    replacedWait.current = waitingRef.current;
     replacedFile.current = qc.getQueryData<FeedFile | null>(qk.manualFile(id));
-    // A save's answer told of the restore (`reread`; the restore event re-sends a read itself,
+    // A save's answer told of the recovery (`reread`; the replacement's resync re-sends a read itself,
     // FeedDetail): a reload already out may have been answered before core took that save, so it
     // is sent again, and the file read that decides the wait is newer than the save.
     if (reread && reloadingRef.current) rereadFileOut(qc, id);
-    void doReload("restored");
+    void doReload("replaced");
   };
   React.useEffect(() => {
-    handlers.current = { onRun, onFile, onStatus, onPageSave, onSaved, onIdle, onJob, checkMoved, onRestored };
+    handlers.current = { onRun, onFile, onStatus, onPageSave, onSaved, onIdle, onJob, checkMoved, onReplaced };
   });
 
   // The file the editor opened on, then each read of it while open.
@@ -397,15 +397,15 @@ function ManualFileEditorInner({ feed, line, latest, reload }: { feed: FeedDef; 
     // A write of the page that started no wait (failed, or changed nothing): runs stored while it
     // was in flight weren't placed (manual-line.ts).
     const onRecheck = () => void checkRuns();
-    // A restore: the file is read again and taken as it is.
-    const onRestored = (reread: boolean) => handlers.current?.onRestored(reread);
+    // A recovery: the file is read again and taken as it is.
+    const onReplaced = (reread: boolean) => handlers.current?.onReplaced(reread);
     line.listeners.add(onNotice);
     line.rechecks.add(onRecheck);
-    line.restores.add(onRestored);
+    line.replacements.add(onReplaced);
     return () => {
       line.listeners.delete(onNotice);
       line.rechecks.delete(onRecheck);
-      line.restores.delete(onRestored);
+      line.replacements.delete(onReplaced);
     };
   }, [line, checkRuns]);
 
@@ -425,11 +425,10 @@ function ManualFileEditorInner({ feed, line, latest, reload }: { feed: FeedDef; 
       if (typeof j?.dropped === "number" && j.dropped > 0) pollNow.current?.();
       return;
     }
-    // Runs stored since the previous event (coalesced). Until the `restore` event of a restore
-    // whose answer came first, they were stored before it (api/events.ts beforeRestoreEvent): the
-    // restored file is what core holds. One that lists only some may have left this feed's out:
+    // Runs stored since the previous event (coalesced). One that lists only some may have left
+    // this feed's out:
     // its runs are read and placed.
-    if (ev.type !== "feed_run" || beforeRestoreEvent(qc)) return;
+    if (ev.type !== "feed_run") return;
     const { runs, truncated } = feedRunsOf(ev.data);
     if (truncated) return void checkRuns();
     // Each of this feed's runs names the save it read (version, saved_at): placed without a
@@ -468,7 +467,7 @@ function ManualFileEditorInner({ feed, line, latest, reload }: { feed: FeedDef; 
         if (stopped()) return;
         const items = await checkRuns();
         if (stopped() || waitingRef.current !== waiting) return;
-        // Read before a restore: the replaced file's version and save time, its busy state.
+        // Read before a recovery: the replaced file's version and save time, its busy state.
         const st = line.era === era ? read : null;
         // Read after the run shown as running was reported to start, and the feed isn't busy: that
         // run ended, though its end never came (a reconnect, `lagged`, `dropped`: api.md §7).

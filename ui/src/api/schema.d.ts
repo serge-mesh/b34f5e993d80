@@ -471,24 +471,6 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/api/ui/v1/config/export": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /** Export the configuration: one JSON document (core.md §2); secrets by name only (422 past 1 GiB or a part the restore wouldn't read; 409 while another export runs; 507 without room on the data disk; a download that stalls for 60 s is ended) */
-        get: operations["exportConfig"];
-        /** Restore an export: replaces all current data (422 for a malformed document, a bad reference or other lanca.zones; 413 past 1 GiB; 408 when the upload stalls for 60 s; 409 while another restore runs; 507 without room on the data disk). The response's generation is the one the restore's `restore` UI event carries */
-        put: operations["restoreConfig"];
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
     "/api/ui/v1/config/impact": {
         parameters: {
             query?: never;
@@ -1601,6 +1583,41 @@ export interface paths {
         get: operations["getIdentity"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/ui/v1/instance/backup": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** A backup of the instance (decision record 0240): a .tar.zst archive of a snapshot of core.db and the files it names, with core's identity, the LAN CA and secrets.key, streamed as it is written. It holds key material: keep it as private as the data directory. 409 while another backup is downloaded; 507 without room on the data disk for the snapshot; a download that takes no data for 60 s is ended and fails */
+        get: operations["downloadBackup"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/ui/v1/instance/recovery": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** The instance recovery under way, if any, and the last ones (decision record 0240) */
+        get: operations["getRecovery"];
+        put?: never;
+        /** Recover the instance from a backup (decision record 0240): the file is stored and validated in the background; once accepted, core restarts, installs it, and keeps the state it replaced for 7 days. Answered once the file is stored (202), with the operation to follow in GET instance/recovery. 409 while another upload or recovery runs; 413 past the bound; 408 when the upload stalls for 60 s; 415 for another media type; 507 without room on the data disk */
+        post: operations["startRecovery"];
         delete?: never;
         options?: never;
         head?: never;
@@ -2793,10 +2810,9 @@ export interface components {
         };
         /**
          * @description An `alert` event's data (api.md §7): alerts raised, repeated, updated, resolved or deleted,
-         *     or whose evidence changed, since the previous `alert` event (coalesced: at most one a second, plus one when a restore commits).
+         *     or whose evidence changed, since the previous `alert` event (coalesced: at most one a second).
          *     Refetch the alert lists (and an alert's evidence that is shown, when `alerts` lists it not
-         *     deleted, or is truncated). Changes made before a config restore go out in an event sent
-         *     before the `restore` event, never after it.
+         *     deleted, or is truncated).
          */
         AlertEvent: {
             /**
@@ -2829,36 +2845,6 @@ export interface components {
             kind: string;
             /** @description `open` or `resolved`; null once deleted. */
             state: components["schemas"]["AlertState"] | null;
-        };
-        /** @description One alert: its `alerts` row and its child rows, column by column (BLOBs as `{"b64": …}`). */
-        AlertExport: {
-            alert: {
-                [key: string]: unknown;
-            };
-            /** @default [] */
-            evidence?: {
-                [key: string]: unknown;
-            }[];
-            /** @default [] */
-            evidence_answers?: {
-                [key: string]: unknown;
-            }[];
-            /** @default [] */
-            evidence_counts?: {
-                [key: string]: unknown;
-            }[];
-            /** @default null */
-            evidence_rule?: {
-                [key: string]: unknown;
-            } | null;
-            /** @default [] */
-            history?: {
-                [key: string]: unknown;
-            }[];
-            /** @default [] */
-            wire_examples?: {
-                [key: string]: unknown;
-            }[];
         };
         /** @description Open alerts of one cause. */
         AlertGroup: {
@@ -3025,14 +3011,6 @@ export interface components {
             /** @description The scrubbed answer as logged, base64. */
             wire: string;
         };
-        AppliedBlob: {
-            /** @description The blob, base64 in chunks. */
-            file: components["schemas"]["B64File"];
-            /** @default null */
-            updated_at?: string | null;
-            /** @default null */
-            version?: string | null;
-        };
         /** @description Whether a setting does something, and why not. */
         Applies: {
             applies: boolean;
@@ -3110,10 +3088,21 @@ export interface components {
             unavailable: components["schemas"]["UnavailableView"][];
         };
         /**
-         * @description A file in base64: a list of chunks (each at most 786432 bytes, 768 KiB, decoded, each
-         *     decoding on its own). A restore reads only this form.
+         * Format: binary
+         * @description An instance backup: a tar archive compressed as one zstd frame (decision record 0240). Its first entry is manifest.json; core restores a backup made by a release with the same core.db schema version.
          */
-        B64File: string[];
+        BackupFile: string;
+        /** @description What a recovered instance was made from: its backup's manifest, in short. */
+        BackupInfo: {
+            /** Format: uint64 */
+            bytes: number;
+            core_version: string;
+            created_at: string;
+            /** Format: uint64 */
+            files: number;
+            fingerprint: string;
+            instance_id: string;
+        };
         BlockResponse: {
             /** Format: ipv4 */
             ipv4?: string | null;
@@ -3645,95 +3634,6 @@ export interface components {
             /** @description When core first published that config. */
             published_at?: string | null;
         };
-        /** @description The configuration part. */
-        Configuration: {
-            /** @default [] */
-            bundles?: components["schemas"]["BundleDef"][];
-            /** @default [] */
-            clients?: components["schemas"]["ClientDef"][];
-            /** @default [] */
-            edges?: components["schemas"]["EdgeDef"][];
-            /**
-             * @description Each feed's stored intent, by id: the parsing settings and update gates it sets. `feeds`
-             *     keeps the effective definitions. A feed left out stores every setting it holds.
-             */
-            feed_intents?: {
-                [key: string]: unknown;
-            };
-            /**
-             * @description Each feed provider's stored intent, by id (#70, `config::feed_live`): the `config` keys
-             *     and `trigger` it sets. `feed_providers` keeps the effective definitions, with the feed
-             *     preset each names. A provider left out stores every field its definition holds.
-             */
-            feed_provider_intents?: {
-                [key: string]: unknown;
-            };
-            /** @default [] */
-            feed_providers?: components["schemas"]["FeedProviderDef"][];
-            /** @default [] */
-            feeds?: components["schemas"]["FeedDef"][];
-            /** @default [] */
-            forward_zones?: components["schemas"]["ForwardZoneDef"][];
-            /** @default [] */
-            listeners?: components["schemas"]["ListenerDef"][];
-            /**
-             * @description Each lookup provider's stored intent, by id (#12, `config::live`): the overrides it
-             *     stores, without what it inherits from the code defaults and its preset. `lookup_providers`
-             *     keeps the effective definitions (what a release without live defaults reads). A provider
-             *     left out (a document from before #12) stores every field its definition holds.
-             */
-            lookup_provider_intents?: {
-                [key: string]: unknown;
-            };
-            /** @default [] */
-            lookup_providers?: components["schemas"]["LookupProviderDef"][];
-            /**
-             * @description The admin's networks; the built-in ones come with the release.
-             * @default []
-             */
-            networks?: components["schemas"]["NetworkDef"][];
-            /** @default [] */
-            profiles?: components["schemas"]["ProfileDef"][];
-            /** @default [] */
-            proxies?: components["schemas"]["ProxyDef"][];
-            /**
-             * @description Secrets by name only. On restore a name may carry a `value`; one without keeps the stored
-             *     value of that secret.
-             * @default []
-             */
-            secrets?: components["schemas"]["SecretExport"][];
-            /**
-             * @description The stored settings rows, by key (a key left out has its default).
-             * @default {}
-             */
-            settings?: {
-                [key: string]: unknown;
-            };
-            /**
-             * @description Named trust stores (PEM certificates only); upstreams and providers name them by id.
-             * @default []
-             */
-            trust_stores?: components["schemas"]["TrustStoreDef"][];
-            /**
-             * @description Each upstream group's stored intent, by id: its own upstreams, the slots it excludes and
-             *     its overrides.
-             */
-            upstream_group_intents?: {
-                [key: string]: unknown;
-            };
-            /** @default [] */
-            upstream_groups?: components["schemas"]["UpstreamGroupDef"][];
-            /**
-             * @description Each upstream's stored intent, by id (#12, `config::net_live`); `upstreams` keeps the
-             *     effective definitions. A group preset's members aren't exported: the group's intent
-             *     builds them again.
-             */
-            upstream_intents?: {
-                [key: string]: unknown;
-            };
-            /** @default [] */
-            upstreams?: components["schemas"]["UpstreamDef"][];
-        };
         /** @description What the configuration gives a plain request from the device now. */
         Configured: {
             /** @description The client entry that gives it, for `client_mac` and `client_range`. */
@@ -4015,7 +3915,7 @@ export interface components {
         };
         /**
          * @description A `dnssec` event's data (api.md §7): DNSSEC validation results stored since the previous
-         *     `dnssec` event (coalesced: at most one a second, plus one when a restore commits). Refetch the DNSSEC queue and results.
+         *     `dnssec` event (coalesced: at most one a second). Refetch the DNSSEC queue and results.
          */
         DnssecEvent: {
             /** @description By outcome: `secure`, `insecure`, `bogus`, `indeterminate`. */
@@ -4072,10 +3972,10 @@ export interface components {
         };
         /**
          * @description A `dnssec_queued` event's data (api.md §7): the DNSSEC validation and cross-check queues
-         *     changed since the previous `dnssec_queued` event (coalesced: at most one a second, plus one when a restore commits). Refetch
+         *     changed since the previous `dnssec_queued` event (coalesced: at most one a second). Refetch
          *     the DNSSEC queue (`GET dnssec/queue`). Every change to what it shows sends one, except a
          *     validation result stored, which sends `dnssec` instead (the item leaves the queue then), and
-         *     a restore, which sends `restore`.
+         *     a recovery, which restarts core.
          */
         DnssecQueuedEvent: {
             /**
@@ -4927,69 +4827,6 @@ export interface components {
             represents: components["schemas"]["Represents"];
             step?: string | null;
         };
-        /** @description The config export document (module docs). */
-        ExportDocument: {
-            /**
-             * @description Alerts with their history and evidence (each a row of `alerts` and its child rows).
-             * @default []
-             */
-            alerts?: components["schemas"]["AlertExport"][];
-            /**
-             * @description The retained, redacted change journal.
-             * @default []
-             */
-            config_changes?: {
-                [key: string]: unknown;
-            }[];
-            /**
-             * @default {
-             *       "bundles": [],
-             *       "clients": [],
-             *       "edges": [],
-             *       "feed_providers": [],
-             *       "feeds": [],
-             *       "forward_zones": [],
-             *       "listeners": [],
-             *       "lookup_providers": [],
-             *       "networks": [],
-             *       "profiles": [],
-             *       "proxies": [],
-             *       "secrets": [],
-             *       "settings": {},
-             *       "trust_stores": [],
-             *       "upstream_groups": [],
-             *       "upstreams": []
-             *     }
-             */
-            configuration?: components["schemas"]["Configuration"];
-            /**
-             * @description The release that wrote it.
-             * @default null
-             */
-            core_version?: string | null;
-            /** @default null */
-            exported_at?: string | null;
-            /**
-             * @description Feed check history, learned schedules with their epochs, content hashes and staleness
-             *     references (feed-scheduling.md §6, §8).
-             * @default {
-             *       "checks": [],
-             *       "feeds": [],
-             *       "providers": []
-             *     }
-             */
-            feed_state?: unknown;
-            /**
-             * Format: uint32
-             * @description The document format. This release writes 2 for configurations containing proxies and 1 otherwise. It reads both formats.
-             */
-            format_version: number;
-            /**
-             * @description Each manual feed's file, and its latest applied run's blob when that differs.
-             * @default []
-             */
-            manual_files?: components["schemas"]["ManualFileExport"][];
-        };
         /** @description The settings an export carries (feeds.md §4). */
         ExportSettings: {
             /** @default mixed */
@@ -5276,9 +5113,8 @@ export interface components {
         };
         /**
          * @description A `feed_run` event's data (api.md §7): feed runs stored since the previous `feed_run` event
-         *     (coalesced: at most one a second, plus one when a restore commits). Refetch the feeds' and providers' statuses and runs;
-         *     `GET feeds/{id}/runs/{run}` has each run's counts, errors and samples. A run stored before a
-         *     config restore is listed in an event sent before the `restore` event, never after it.
+         *     (coalesced: at most one a second). Refetch the feeds' and providers' statuses and runs;
+         *     `GET feeds/{id}/runs/{run}` has each run's counts, errors and samples.
          */
         FeedRunEvent: {
             /**
@@ -5680,6 +5516,12 @@ export interface components {
         };
         /** @description Core's identity and LAN CA (Settings → Identity). */
         IdentityInfo: {
+            /**
+             * @description The dataset core serves: a new id after each instance recovery (decision record 0240).
+             *     A page that read another one discards what it read; its changes, sent with
+             *     `X-Picket-Dataset`, are refused (`409 dataset_replaced`).
+             */
+            dataset: string;
             /** @description Core's key fingerprint `SHA256:…`, which edges pin. */
             fingerprint: string;
             instance_id: string;
@@ -6022,8 +5864,7 @@ export interface components {
         /**
          * @description A `lanca_served` event's data (api.md §7): edges' sessions started (a `hello`) or ended, or
          *     their reports of the root each managed listener's certificate comes from changed, since the
-         *     previous `lanca_served` event (coalesced: at most one a second, plus one when a restore
-         *     commits). Refetch `GET settings`: `lanca.listeners` holds each listener's state (`current`,
+         *     previous `lanca_served` event (coalesced: at most one a second). Refetch `GET settings`: `lanca.listeners` holds each listener's state (`current`,
          *     `other_root`, `none`, `offline`).
          */
         LancaServedEvent: {
@@ -6890,22 +6731,6 @@ export interface components {
         };
         /** @enum {string} */
         MacFrom: "device_key" | "client_first_mac" | "unknown";
-        /** @description One manual feed's file. */
-        ManualFileExport: {
-            /**
-             * @description The latest applied run's blob, when it differs from the file (a later save was held or
-             *     rejected): applied on restore while the file stays the feed's file.
-             * @default null
-             */
-            applied?: components["schemas"]["AppliedBlob"] | null;
-            feed: string;
-            /** @description The file, base64 in chunks. */
-            file: components["schemas"]["B64File"];
-            /** @default null */
-            saved_at?: string | null;
-            /** @default null */
-            version?: string | null;
-        };
         /** @description One stored match (core.md §6 step 3). */
         Match: {
             /** @description The bundle whose feed holds the rule. */
@@ -7135,6 +6960,48 @@ export interface components {
         };
         /** @enum {string} */
         OnFull: "reply_anyway" | "servfail";
+        /** @description One recovery operation (`recovery/state.json`; `GET instance/recovery`). */
+        Operation: {
+            /** @default null */
+            accepted_at?: string | null;
+            /**
+             * Format: uint64
+             * @description The archive's size.
+             */
+            archive_bytes: number;
+            /**
+             * @description The backup, once its manifest was read.
+             * @default null
+             */
+            backup?: components["schemas"]["BackupInfo"] | null;
+            /**
+             * @description The dataset id the recovered instance got.
+             * @default null
+             */
+            dataset?: string | null;
+            /**
+             * @description Why it was rejected or failed.
+             * @default null
+             */
+            error?: string | null;
+            /** @default null */
+            finished_at?: string | null;
+            id: string;
+            /** @default null */
+            installed_at?: string | null;
+            phase: components["schemas"]["Phase"];
+            /**
+             * @description Until when the state it replaced is kept (`recovery/previous/<id>`), once completed.
+             * @default null
+             */
+            previous_kept_until?: string | null;
+            /** @description When the archive was received. */
+            received_at: string;
+            /** @description `upload` (the UI API) or `cli` (`picket-core recover`). */
+            source: string;
+            /** @description When the phase last changed. */
+            updated_at: string;
+        };
         /** @description What a change produced. */
         Outcome: {
             /**
@@ -7330,6 +7197,8 @@ export interface components {
             /** @description `held` or `rejected`. */
             status: string;
         };
+        /** @description Where a recovery operation stands (decision record 0240). */
+        Phase: "validating" | "rejected" | "accepted" | "installing" | "starting" | "completed" | "rolling_back" | "failed";
         /**
          * @description `keep`, `disable` or `delete`.
          * @enum {string}
@@ -8241,6 +8110,23 @@ export interface components {
             /** Format: double */
             value: number;
         };
+        /** @description `GET instance/recovery`: the recovery under way, if any, and the last ones. */
+        RecoveryView: {
+            /**
+             * @description The operation under way (`validating` or `accepted`; the others only last while core
+             *     isn't serving).
+             */
+            current?: components["schemas"]["Operation"] | null;
+            /** @description The dataset this core serves: a new one after each recovery. */
+            dataset: string;
+            /**
+             * @description The last operations that ended, newest first: the last 5, and any older one whose parked
+             *     state is still kept.
+             */
+            recent: components["schemas"]["Operation"][];
+            /** @description Core is about to restart to install `current`. */
+            restarting: boolean;
+        };
         Redirect: {
             /** @default [] */
             interfaces?: string[];
@@ -8460,53 +8346,6 @@ export interface components {
         };
         /** @enum {string} */
         ResponseChecks: "skip_after_allow" | "all";
-        /**
-         * @description A `restore` event's data (api.md §7): a config restore committed and core reloaded from it
-         *     (core.md §2). Every open tab refetches what it shows.
-         */
-        RestoreEvent: {
-            /** @description When the restore finished. */
-            at: string;
-            /**
-             * Format: uint64
-             * @description The restore generation: one more with every restore since core started. The restore's own
-             *     `PUT config/export` response carries the same value, so the tab that restored knows its
-             *     event. This event goes out (after the commit) before that response, so the tab re-reads
-             *     once, on whichever of the two comes first; and the generation starts again at 0 when core
-             *     restarts (a tab forgets the generations it knows when this WebSocket reconnects).
-             */
-            generation: number;
-        };
-        /** @description What a restore reports. */
-        RestoreResult: {
-            /**
-             * Format: uint64
-             * @description The restore generation this restore committed (one more with every restore since core
-             *     started): the `generation` its `restore` UI event carries (api.md §7), so the tab that
-             *     restored can tell its own event from another tab's. The event goes out (after the commit)
-             *     before this response, so a restoring tab re-reads once, on whichever of the two comes first;
-             *     and the generation starts again at 0 when core restarts, so a tab forgets the generations
-             *     it knows when its UI WebSocket reconnects.
-             */
-            generation: number;
-            /**
-             * @description Secrets the restored configuration names that still have no value: set them under
-             *     Secrets.
-             */
-            missing_secrets: string[];
-            restored: boolean;
-            /**
-             * @description What the restore leaves for the admin, one sentence each, at most 50 (the last counts the
-             *     rest): edges whose bundle heads are held until their feeds' first checks, manual feeds
-             *     whose applied version runs before their saved file, feed providers that check again at
-             *     once or wait (disabled, or an `sqs` trigger without its AWS keys), lookup providers
-             *     starting with empty verdict caches, edges this core had that the document doesn't,
-             *     settings left out or defaulted (a document from another release), and edges' configs
-             *     that couldn't be rendered after the commit (core keeps trying; the restore is done all
-             *     the same).
-             */
-            warnings: string[];
-        };
         /** @description Retention windows per data class (storage.md §4; default 72 h, feed checks 60 days). */
         RetentionSettings: {
             /**
@@ -8915,11 +8754,6 @@ export interface components {
             bundles: string[];
             /** @description `provider` (its `settings.scope`) or `attachment` (the profile's). */
             from: string;
-        };
-        SecretExport: {
-            name: string;
-            /** @description Never written by an export; a value set here is stored on restore. */
-            value?: string | null;
         };
         SecretMeta: {
             /** @description The value itself is write-only and never returned. */
@@ -9348,7 +9182,7 @@ export interface components {
             /**
              * @description The settings' version: pass it as `base_version` to `PUT settings`, which then refuses
              *     the write (409, `settings_changed`) if the settings changed since. It changes with every
-             *     write that changes a value, a restore and a LAN CA rotation included.
+             *     write that changes a value, a LAN CA rotation included.
              */
             version: string;
         };
@@ -9525,7 +9359,7 @@ export interface components {
         };
         /**
          * @description A `temp_allow` event's data (api.md §7): temporary allows changed since the previous
-         *     `temp_allow` event (coalesced: at most one a second, plus one when a restore commits). Refetch `GET temp-allows` (and a
+         *     `temp_allow` event (coalesced: at most one a second). Refetch `GET temp-allows` (and a
          *     device's or profile's `query-summary`).
          */
         TempAllowEvent: {
@@ -9913,7 +9747,7 @@ export interface components {
              */
             ip?: number;
         };
-        /** @description One UI WebSocket frame (api.md §7 `/api/ui/v1/events`): `{type, data}`. `alert`, `feed_run`, `temp_allow`, `dnssec`, `dnssec_queued` and `lanca_served` are coalesced (at most one per type a second, plus one per type when a restore commits, carrying what changed since the previous one, bounded); `lagged` comes before the socket closes for a client too slow to keep up. */
+        /** @description One UI WebSocket frame (api.md §7 `/api/ui/v1/events`): `{type, data}`. `alert`, `feed_run`, `temp_allow`, `dnssec`, `dnssec_queued` and `lanca_served` are coalesced (at most one per type a second, carrying what changed since the previous one, bounded); `lagged` comes before the socket closes for a client too slow to keep up. */
         UiEventFrame: {
             data: components["schemas"]["AlertEvent"];
             /** @constant */
@@ -9934,10 +9768,6 @@ export interface components {
             data: components["schemas"]["BundleVersionEvent"];
             /** @constant */
             type: "bundle_version";
-        } | {
-            data: components["schemas"]["RestoreEvent"];
-            /** @constant */
-            type: "restore";
         } | {
             data: components["schemas"]["TempAllowEvent"];
             /** @constant */
@@ -11747,72 +11577,6 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ConfigChangePage"];
-                };
-            };
-            401: components["responses"]["Unauthenticated"];
-            /** @description Error */
-            default: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["Error"];
-                };
-            };
-        };
-    };
-    exportConfig: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Success */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ExportDocument"];
-                };
-            };
-            401: components["responses"]["Unauthenticated"];
-            /** @description Error */
-            default: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["Error"];
-                };
-            };
-        };
-    };
-    restoreConfig: {
-        parameters: {
-            query?: never;
-            header: {
-                "X-Picket-UI": components["parameters"]["UiMutationHeader"];
-            };
-            path?: never;
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["ExportDocument"];
-            };
-        };
-        responses: {
-            /** @description Success */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["RestoreResult"];
                 };
             };
             401: components["responses"]["Unauthenticated"];
@@ -14812,6 +14576,167 @@ export interface operations {
                 };
             };
             401: components["responses"]["Unauthenticated"];
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+        };
+    };
+    downloadBackup: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/octet-stream": components["schemas"]["BackupFile"];
+                    "application/zstd": components["schemas"]["BackupFile"];
+                };
+            };
+            401: components["responses"]["Unauthenticated"];
+            /** @description Another backup is being downloaded (`busy`). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description The data disk has too little free space for the backup's snapshot. */
+            507: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+        };
+    };
+    getRecovery: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RecoveryView"];
+                };
+            };
+            401: components["responses"]["Unauthenticated"];
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+        };
+    };
+    startRecovery: {
+        parameters: {
+            query?: never;
+            header: {
+                "X-Picket-UI": components["parameters"]["UiMutationHeader"];
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/octet-stream": components["schemas"]["BackupFile"];
+                "application/zstd": components["schemas"]["BackupFile"];
+            };
+        };
+        responses: {
+            /** @description Success */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Operation"];
+                };
+            };
+            401: components["responses"]["Unauthenticated"];
+            /** @description The upload sent nothing for 60 s. */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description Another upload or recovery runs (`busy`, `recovery_running`). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description The file is larger than a backup this release recovers. */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description Another media type than application/zstd or application/octet-stream. */
+            415: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description The data disk has too little free space for the file. */
+            507: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
             /** @description Error */
             default: {
                 headers: {

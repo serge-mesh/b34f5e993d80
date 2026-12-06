@@ -23,24 +23,11 @@ pub(crate) fn redact_for_kind(kind: EntityKind, diff: &Value) -> Value {
 }
 
 /// Redacts a stored or imported `config_changes` diff value according to its `entity` column,
-/// ensuring legacy rows from older releases or backups never leak credentials when read,
-/// exported, or restored.
+/// ensuring legacy rows from older releases or backups never leak credentials when read.
 pub fn redact_stored_diff(entity: &str, diff: &Value) -> Value {
     match EntityKind::parse_str(entity) {
         Some(kind) => redact_for_kind(kind, diff),
         None => redact(diff),
-    }
-}
-
-/// Redacts a stored or imported `config_changes.diff_json` string according to its `entity`
-/// column. Unparseable JSON returns `"null"` rather than passing raw text through.
-pub fn redact_stored_diff_json(entity: &str, diff_json: &str) -> String {
-    match serde_json::from_str::<Value>(diff_json) {
-        Ok(v) => {
-            let redacted = redact_stored_diff(entity, &v);
-            serde_json::to_string(&redacted).unwrap_or_else(|_| "null".into())
-        }
-        Err(_) => "null".into(),
     }
 }
 

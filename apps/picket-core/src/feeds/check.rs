@@ -1373,10 +1373,10 @@ struct ChangedFile {
     method: &'static str,
 }
 
-/// The change times a check records for a feed. A first check (no `last`: a new, retargeted or
-/// restored feed) records a change only if the file's BLAKE3 differs from the feed's
-/// `seen_blake3`, and none without one (feed-scheduling.md §3), so a restore, a changed ETag on
-/// the same bytes or a new feed fakes no change.
+/// The change times a check records for a feed. A first check (no `last`: a new or retargeted
+/// feed) records a change only if the file's BLAKE3 differs from the feed's `seen_blake3`, and
+/// none without one (feed-scheduling.md §3), so a changed ETag on the same bytes or a new feed
+/// fakes no change.
 fn change_times_of(b: &FeedBefore, c: &ChangedFile, now: Timestamp) -> Vec<ChangeTime> {
     if b.st.last.is_some() {
         let t = checked_times(&c.change_times, b.st.last_ok_at, now);

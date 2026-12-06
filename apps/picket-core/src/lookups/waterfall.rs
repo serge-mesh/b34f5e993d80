@@ -120,7 +120,6 @@ struct Admissions {
     edge: String,
     queued: i64,
     queries: Vec<QueryLinks>,
-    restore_generation: u64,
 }
 
 impl Admissions {
@@ -222,7 +221,6 @@ pub(super) struct Terminal {
     attempts: i64,
     settled: i64,
     recorded_at: jiff::Timestamp,
-    restore_generation: u64,
 }
 
 impl Terminal {
@@ -233,7 +231,6 @@ impl Terminal {
         observation: Option<Execution>,
         attempts: i64,
         clock: &Clock,
-        restore_generation: u64,
     ) -> Self {
         let status = observation.map_or_else(
             || match completion {
@@ -251,7 +248,6 @@ impl Terminal {
             attempts,
             settled: tick(),
             recorded_at: clock.now(),
-            restore_generation,
         }
     }
 
@@ -302,7 +298,6 @@ impl Writer {
         &self,
         edge: &str,
         queued: i64,
-        restore_generation: u64,
         groups: BTreeMap<usize, QueryLinks>,
     ) -> tokio::sync::watch::Sender<bool> {
         let (publish, published) = tokio::sync::watch::channel(false);
@@ -320,7 +315,6 @@ impl Writer {
                 edge: edge.to_owned(),
                 queued,
                 queries,
-                restore_generation,
             }));
         }
         publish
@@ -329,7 +323,6 @@ impl Writer {
     fn start(state: &crate::state::AppState) -> Self {
         let (sender, mut jobs) = tokio::sync::mpsc::channel::<Observation>(super::queue::MAX_DISPATCHED);
         let db = state.db.clone();
-        let restore = state.restore.clone();
         #[cfg(feature = "testkit")]
         let analysis = state.analysis.clone();
         let shutdown = state.shutdown.clone();
@@ -354,15 +347,10 @@ impl Writer {
                     };
                     analysis.paused_at(point).await;
                 }
-                let restore = restore.clone();
                 let shutdown = shutdown.clone();
                 let result = db
                     .write(move |c| {
-                        let generation = match &job {
-                            Observation::Admissions(a) => a.restore_generation,
-                            Observation::Terminal(t) => t.restore_generation,
-                        };
-                        if !shutdown.is_cancelled() && restore.is_current(generation) {
+                        if !shutdown.is_cancelled() {
                             match job {
                                 Observation::Admissions(a) => a.store(c)?,
                                 Observation::Terminal(t) => t.store(c)?,
@@ -508,7 +496,6 @@ mod tests {
             edge: "e".into(),
             queued: 0,
             queries,
-            restore_generation: 0,
         };
         batch(vec![group(1, &["p", "q"]), group(2, &["p"])])
             .store(&mut db)
@@ -551,7 +538,6 @@ mod tests {
             Some(Execution::settled("clean")),
             0,
             &Clock::default(),
-            0,
         );
         terminal.store(&db).unwrap();
         assert_eq!(outcome(2), "clean");

@@ -1,5 +1,5 @@
 //! Retiring a deleted feed's data (storage.md §4; feeds.md §5 "skipped on a feed's first run"),
-//! so a feed created again with the same id (a preset installed again, a restore) starts clean.
+//! so a feed created again with the same id (a preset installed again) starts clean.
 //!
 //! Deleting a feed writes, in the same transaction, a `feed_purges` row with a new run id *D*
 //! from `feed_run_ids` (newer than every run of the deleted feed), and closes the feed's store

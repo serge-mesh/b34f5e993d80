@@ -210,6 +210,11 @@ impl Registry {
         self.root.join("staging")
     }
 
+    /// The directory `feeds/` (and the key sets' `bundles/`) is under.
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
     /// The directory that holds every feed store.
     pub fn feeds_root(&self) -> PathBuf {
         self.root.join("feeds")

@@ -210,6 +210,8 @@ older than expected, with its age), **Partial** (a known limit cut the result), 
    edge's answer cache".
 5. Export and restore say what they do: "Export configuration", "Restore configuration
    (replaces the current one)", and once #143 lands "Instance backup" and "Recover instance".
+   (Decision record 0240: Settings → Backup and recovery offers "Download a backup" and "Recover
+   from a backup".)
 6. A threshold in alert settings is a **Delay before alerting** ("how long the condition must
    last"), never a metric value. Zero is "Alert immediately", not "off".
 7. The same four-question check applies to extension text and CLI help. The extension block page

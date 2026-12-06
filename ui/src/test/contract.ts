@@ -520,12 +520,12 @@ export function refusalViolations(method: string, path: string, status: number, 
  * The UI events whose frames a test's fake socket checks against core's `UiEventFrame` (strict:
  * required fields, enums, no unknown fields where the document denies them): the LAN CA's
  * (`lanca` with its one `LancaEventKind`, `rotated`, and `previous`; `lanca_served`), the DNSSEC queue's
- * (`dnssec_queued`), `restore` with its generation (core 07acc1c), `job` with its `run` and
+ * (`dnssec_queued`), `job` with its `run` and
  * `dropped`, and the coalesced `alert` and `feed_run` with their bounded lists (core a3eb6d5:
  * test/events.ts builds them; `listViolations`). Others are emitted partly by tests on purpose (the
  * UI reads them defensively) and aren't checked.
  */
-const CHECKED_EVENTS = new Set(["lanca", "lanca_served", "dnssec_queued", "restore", "job", "alert", "feed_run"]);
+const CHECKED_EVENTS = new Set(["lanca", "lanca_served", "dnssec_queued", "job", "alert", "feed_run"]);
 
 /** Core's bound on an `alert` event's `alerts` and a `feed_run` event's `runs` (web/events.rs MAX_EVENT_ALERTS, MAX_EVENT_RUNS). */
 const MAX_EVENT_LIST = 64;
@@ -566,10 +566,9 @@ export function eventViolations(frame: unknown): string[] {
 
 /**
  * Successful answers a mock must give in core's shape (the document's response schema), where the
- * UI reads a field core added: a restore's `generation` (core 07acc1c), which tells the restoring
- * tab its own `restore` event.
+ * UI reads what the recovery reports (decision record 0240).
  */
-const CHECKED_ANSWERS: Record<string, string> = { "PUT /config/export": "RestoreResult" };
+const CHECKED_ANSWERS: Record<string, string> = { "POST /instance/recovery": "Operation", "GET /instance/recovery": "RecoveryView" };
 
 /** Each alert kind's area as core's catalogue states it (`GET alert-kinds`, captured from core 5ef64b0). */
 const KIND_AREA = new Map((alertKinds as { kind: string; area: string }[]).map((k) => [k.kind, k.area]));
@@ -606,8 +605,7 @@ export function answerViolations(method: string, path: string, status: number, b
 /**
  * The wave-5 endpoints' own refusals beyond what core's OpenAPI document types (core 720be97):
  * logs/api.rs and logs/query.rs (400 for a bad time or name, 422 for a window past the query-log
- * retention), lookups/api.rs, dnssec/api.rs, config/export.rs (the restore's format, zones and
- * size), lookups/api.rs's temp-allows cursor (400), the evidence's cursor (400), a provider's
+ * retention), lookups/api.rs, dnssec/api.rs, lookups/api.rs's temp-allows cursor (400), the evidence's cursor (400), a provider's
  * listing's prefix, `q` and cursor (400) and PUT settings' lanca.zones (a rotation's
  * lanca.rotate_from, 422, 409 and 503). The limits' bounds are the document's now
  * (`paramViolations`).
@@ -667,21 +665,6 @@ function waveFiveRefusals(method: string, template: string, query: URLSearchPara
     const before = out.length;
     zonesRefusals(body, lookup, bad);
     if (out.length === before) settingsBaseRefusal(query, lookup, bad);
-  }
-  if (method === "PUT" && template === "/config/export") {
-    const doc = body as { format_version?: unknown; configuration?: { settings?: Record<string, unknown> } } | null;
-    if (!doc || typeof doc !== "object" || Array.isArray(doc)) bad(422, "the body isn't a config export document");
-    else {
-      // stream.rs reads format_version as a u32 (a missing one is "missing field"); export.rs
-      // `check_head` refuses 0 and a newer format.
-      if (!("format_version" in doc)) bad(422, "format_version: required");
-      else if (typeof doc.format_version !== "number" || !Number.isInteger(doc.format_version) || doc.format_version < 0 || doc.format_version > 0xffffffff) bad(422, "format_version: a whole number");
-      else if (doc.format_version === 0) bad(422, "an export of format 0 (this release reads formats 1 to 2)");
-      else if (doc.format_version > 2) bad(422, "the document is from a newer release");
-      const zones = doc.configuration?.settings?.["lanca.zones"];
-      const have = lancaZones(lookup);
-      if (zones !== undefined && have && JSON.stringify(normZones(zones)) !== JSON.stringify(normZones(have))) bad(422, "the document's lanca.zones differ from this instance's");
-    }
   }
   return out;
 }

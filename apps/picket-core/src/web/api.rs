@@ -1057,7 +1057,7 @@ pub struct SettingsView {
     pub settings: crate::settings::Settings,
     /// The settings' version: pass it as `base_version` to `PUT settings`, which then refuses
     /// the write (409, `settings_changed`) if the settings changed since. It changes with every
-    /// write that changes a value, a restore and a LAN CA rotation included.
+    /// write that changes a value, a LAN CA rotation included.
     pub version: String,
     /// The compiled-in release keys (`release_keys`).
     pub release_keys: Vec<String>,
@@ -1186,6 +1186,17 @@ async fn put_settings(
     Ok(Json(settings_view(&s, new).await?))
 }
 
+/// A backup file's schema (`instance/backup`, `instance/recovery`).
+fn backup_file_schema(c: &mut super::openapi::Components) -> serde_json::Value {
+    c.define("BackupFile", |_| {
+        serde_json::json!({
+            "type": "string",
+            "format": "binary",
+            "description": "An instance backup: a tar archive compressed as one zstd frame (decision record 0240). Its first entry is manifest.json; core restores a backup made by a release with the same core.db schema version."
+        })
+    })
+}
+
 /// Core's identity and LAN CA (Settings → Identity).
 #[derive(Clone, Debug, Serialize, JsonSchema)]
 pub struct IdentityInfo {
@@ -1208,6 +1219,10 @@ pub struct IdentityInfo {
     /// When this core process started (A-51): no delay that core counts itself (an edge
     /// offline, a condition it watches) is counted from before it.
     pub started_at: String,
+    /// The dataset core serves: a new id after each instance recovery (decision record 0240).
+    /// A page that read another one discards what it read; its changes, sent with
+    /// `X-Picket-Dataset`, are refused (`409 dataset_replaced`).
+    pub dataset: String,
 }
 
 async fn identity(
@@ -1226,6 +1241,7 @@ async fn identity(
         lanca_download: "/lanca/ca.crt".into(),
         ui_embedded: super::assets::embedded(),
         plain_http: !tls,
+        dataset: s.recovery.dataset.clone(),
     })
 }
 
@@ -1628,6 +1644,47 @@ pub fn routes() -> Routes {
             identity,
         )
         .route(
+            Op::get(
+                "/instance/backup",
+                "downloadBackup",
+                "A backup of the instance (decision record 0240): a .tar.zst archive of a snapshot of core.db and the files it names, with core's identity, the LAN CA and secrets.key, streamed as it is written. It holds key material: keep it as private as the data directory. 409 while another backup is downloaded; 507 without room on the data disk for the snapshot; a download that takes no data for 60 s is ended and fails",
+                "settings",
+            )
+            .ok_raw(crate::recovery::api::MEDIA, backup_file_schema)
+            .err("409", "Another backup is being downloaded (`busy`).")
+            .err("507", "The data disk has too little free space for the backup's snapshot."),
+            crate::recovery::api::get_backup,
+        )
+        .route(
+            Op::get(
+                "/instance/recovery",
+                "getRecovery",
+                "The instance recovery under way, if any, and the last ones (decision record 0240)",
+                "settings",
+            )
+            .ok::<crate::recovery::api::RecoveryView>(),
+            crate::recovery::api::get_recovery,
+        )
+        .route_with(
+            Op::post(
+                "/instance/recovery",
+                "startRecovery",
+                "Recover the instance from a backup (decision record 0240): the file is stored and validated in the background; once accepted, core restarts, installs it, and keeps the state it replaced for 7 days. Answered once the file is stored (202), with the operation to follow in GET instance/recovery. 409 while another upload or recovery runs; 413 past the bound; 408 when the upload stalls for 60 s; 415 for another media type; 507 without room on the data disk",
+                "settings",
+            )
+            .body_raw(crate::recovery::api::MEDIA, backup_file_schema)
+            .ok::<crate::recovery::Operation>()
+            .status("202")
+            .err("408", "The upload sent nothing for 60 s.")
+            .err("409", "Another upload or recovery runs (`busy`, `recovery_running`).")
+            .err("413", "The file is larger than a backup this release recovers.")
+            .err("415", "Another media type than application/zstd or application/octet-stream.")
+            .err("507", "The data disk has too little free space for the file."),
+            crate::recovery::api::post_recovery,
+            // The upload streams into recovery/uploads/ with its own bound.
+            |m| m.layer(axum::extract::DefaultBodyLimit::disable()),
+        )
+        .route(
             Op::get("/settings", "getSettings", "All settings", "settings").ok::<SettingsView>(),
             get_settings,
         )
@@ -1739,30 +1796,6 @@ pub fn routes() -> Routes {
             )
             .ok_with(issue_page),
             config_issues,
-        )
-        .route(
-            Op::get(
-                "/config/export",
-                "exportConfig",
-                "Export the configuration: one JSON document (core.md §2); secrets by name only (422 past 1 GiB or a part the restore wouldn't read; 409 while another export runs; 507 without room on the data disk; a download that stalls for 60 s is ended)",
-                "settings",
-            )
-            .ok::<crate::config::export::ExportDocument>(),
-            crate::config::export::api_get,
-        )
-        .route_with(
-            Op::put(
-                "/config/export",
-                "restoreConfig",
-                "Restore an export: replaces all current data (422 for a malformed document, a bad reference or other lanca.zones; 413 past 1 GiB; 408 when the upload stalls for 60 s; 409 while another restore runs; 507 without room on the data disk). The response's generation is the one the restore's `restore` UI event carries",
-                "settings",
-            )
-            .body::<crate::config::export::ExportDocument>()
-            .ok::<crate::config::export::RestoreResult>(),
-            crate::config::export::api_put,
-            // The restore streams its body into staging/ with its own bound (`MAX_DOCUMENT_BYTES`,
-            // 413 past it).
-            |m| m.layer(axum::extract::DefaultBodyLimit::disable()),
         )
         .route(
             Op::get(

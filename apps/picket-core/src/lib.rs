@@ -25,6 +25,7 @@
 //! | [`config`] | the configuration model, validation, system objects, journal (core.md §2) |
 //! | [`settings`] | typed settings with defaults (core.md §11) |
 //! | [`instance`] | the data directory: `init`, the marker, `run`'s start checks (core.md §13) |
+//! | [`recovery`] | instance backups, and recovery from one through a restart (decision record 0240) |
 //! | [`identity`] | core's Ed25519 identity (api.md §1) |
 //! | [`psl`] | registrable domains from the bundled public suffix list (core.md §8, §9) |
 //! | [`cli`] | the command line (core.md §13) |
@@ -64,6 +65,7 @@ pub mod modules;
 pub mod net;
 pub mod psl;
 pub mod queues;
+pub mod recovery;
 pub mod retention;
 pub mod run;
 pub mod scheduler;

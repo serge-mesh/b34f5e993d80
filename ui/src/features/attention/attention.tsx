@@ -365,7 +365,7 @@ export function attentionFromState(state: { issues?: Issue[]; pending?: PendingE
       area: "health",
       tone: "attention",
       title: plural(empty.length, "secret has no value", "secrets have no value"),
-      effect: "What uses a secret without a value cannot sign in to its service until the value is set. A restored configuration carries secret names, never their values.",
+      effect: "What uses a secret without a value cannot sign in to its service until the value is set.",
       action: {
         label: "Open secrets",
         link: (c, cls) => (

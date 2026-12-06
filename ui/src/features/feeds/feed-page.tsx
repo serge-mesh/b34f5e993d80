@@ -17,7 +17,7 @@ import { StatusBadge } from "@/components/patterns/status";
 import { ObjectTabs, tabPanelProps, useTab } from "@/components/patterns/tabs";
 import { SafeText } from "@/components/patterns/text";
 import { Button } from "@/components/ui/button";
-import { isRestore, useUiEvent } from "@/api/events";
+import { isReplaced, useUiEvent } from "@/api/events";
 import { invalidateConfig, useDeleteEntity, useDownloadModules, useEntities, useEntity, useFeedStatuses } from "@/api/queries";
 import type { FeedDef, FeedStatus, ModuleInfo, ResolvedView } from "@/api/types";
 import { formatsNote, moduleFormats } from "@/lib/feed-formats";
@@ -36,7 +36,7 @@ import { FEED_STATE, bundlesOf, effectivePolicy, feedFollowKey, feedState, getFe
 import { Entries } from "./entries";
 import { ImportIntoDialog } from "./import";
 import { ManualFileEditor } from "./manual-file";
-import { createLine, restored } from "./manual-line";
+import { createLine, replaced } from "./manual-line";
 import { FeedOverview } from "./overview";
 import { RuleHandling, type FeedForm } from "./rule-handling";
 import { FEED_LABELS, FeedBasics, SafetyCheckSetting, UpdateGates } from "./settings";
@@ -238,13 +238,13 @@ function FeedBody({ feed, view }: Readonly<{ feed: FeedDef; view: ResolvedView }
   const [line] = React.useState(createLine);
   const [fileDirty, setFileDirty] = React.useState(false);
   const fileGuard = usePageDraftGuard({ staysOnPage: true });
-  // A restore replaced core's data: a read of the file still out is sent again (its answer would
+  // A recovery replaced core's data: a read of the file still out is sent again (its answer would
   // be the replaced file), what the page knew of the file's saves goes, and an open editor reads
   // the file (or takes that read).
   useUiEvent((ev) => {
-    if (!isRestore(ev)) return;
+    if (!isReplaced(ev)) return;
     rereadFileOut(qc, id);
-    restored(line);
+    replaced(line);
   });
   const [format, followFormat] = useDraftFormat(feed);
   const inherit = useFeedInherit(feed, view, format);

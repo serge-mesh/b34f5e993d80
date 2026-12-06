@@ -37,7 +37,7 @@ pub struct SecretEntry {
     pub source: String,
     /// The source takes new values for it here.
     pub writable: bool,
-    /// It has a value (a restored configuration names secrets without values).
+    /// It has a value (a configuration can name secrets that have none yet).
     pub has_value: bool,
     /// Which version of the value the source holds: a new one each time it is set. Edges report
     /// the revisions they use, so a rotation shows as done only once they use the new one.

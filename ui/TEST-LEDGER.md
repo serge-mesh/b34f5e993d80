@@ -6,6 +6,33 @@ applies). A test stays out of this file when only an address, a title or a label
 
 Add to it in the same commit that deletes or rewrites a test. Newest replacement first.
 
+## Instance backup and recovery replace the configuration export and restore — #81 (decision record 0240)
+
+Settings → Backup and recovery downloads an instance backup and recovers from one; core restarts
+to install it. There is no live restore, so no `restore` event, restore generation or ordering of
+events around one: a page tells a recovered core by its identity's `dataset` when its socket opens
+again (`app-shell.tsx`), reads everything again as replaced (`resync(qc, true)`), and its changes
+carry the dataset it loaded with (`X-Picket-Dataset`), which core refuses once replaced.
+
+| Where the test was | What became of it |
+| --- | --- |
+| `features/settings/backup.test.tsx` › every export, preview, gate and restore outcome test | Rewritten for the new page in the same file: the backup's download and refusal, the recovery's confirmation, its operation followed through validating, accepted, restarting and completed, a refused backup, a refused upload |
+| `pages/review-fixes-6b2.test.tsx` › U3: a restore resets what the manual editor knows of its file's saves | `features/feeds/manual-file-replaced.test.tsx`, triggered by the replacement (`resync(qc, true)`) instead of a `restore` event; the tests of an event sent ahead of the restore's own, and of the restoring tab's answer, no longer apply |
+| `pages/review-fixes-5d5.test.tsx` › R1–R4 (the restoring tab's wait for its event; reads and saves overtaken by a restore) | No longer apply: a recovery restarts core, which ends every socket and every request in flight |
+| `pages/review-fixes-9c3.test.tsx` › U2: the restoring tab's wait for its restore's own event is bounded | No longer applies (no restore event) |
+| `pages/review-fixes-w5.test.tsx` › Z4: the restore reads format_version wherever the document's top level has it | No longer applies (no export document) |
+| `pages/ui-cf2.test.tsx` › reads everything again on core's restore event | Replaced by `components/layout/core-changes.test.tsx` › on a reconnect to a recovered core: reads everything again and says so |
+| `pages/ui-cf3.test.tsx` › P5: the restoring tab knows its own restore event by the generation | No longer applies; the contract checks a recovery's answer instead (`test/contract-frames-and-answers.test.ts`) |
+| `pages/wave5-ops.test.tsx` › config export and restore | No longer applies |
+
+Added: `components/layout/core-changes.test.tsx` › a dataset another than the one the page read
+(the banner, the re-read, the header a page's changes carry).
+
+The history-named test files (`pages/review-fixes*.test.tsx`, `pages/ui-c*.test.tsx`,
+`pages/wave5-ops.test.tsx`, `pages/final2-fixes.test.tsx`, `pages/core-followups.test.tsx`) are
+split by block into behaviour-named files beside what they test (#19); their tests only moved,
+and lost the review codes from their titles.
+
 ## Feed providers' and feeds' live defaults — #70 (decision record 0220)
 
 Feed providers and feeds store their intent: their forms read `/resolved` and send only what is

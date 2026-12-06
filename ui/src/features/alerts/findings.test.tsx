@@ -163,7 +163,7 @@ describe("what blocked a request", () => {
   const T = { timeout: 8000 };
   type Rec = Record<string, unknown>;
 
-  describe("P5: devices' MACs, alerts of several edges, lookup blocks, a restore's warnings", () => {
+  describe("lookup blocks, wire mismatches and devices' TLS offers", () => {
 
     it("shows what blocked a category_blocked alert: a lookup provider's verdict, or the feeds", async () => {
       const lookup = W5["/alerts/{lookup block}"] as { alert: Alert };

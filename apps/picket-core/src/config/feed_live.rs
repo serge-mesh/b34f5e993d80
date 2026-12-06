@@ -305,8 +305,8 @@ pub fn resolve_provider_definition(
     p: &FeedProviderDef,
 ) -> Result<FeedProviderDef, String> {
     // A named preset that doesn't build (a release without it) leaves the definition
-    // unresolvable: a load keeps the one it had and a restore refuses the document, rather than
-    // running without the preset's source.
+    // unresolvable: a load keeps the one it had, rather than running without the preset's
+    // source.
     preset_layer(&p.module, p.preset.as_ref())?;
     let (mut def, _, _) = resolve_provider(modules, &managed_of_provider(p), &stored_of_provider(p))?;
     def.system = p.system;
@@ -343,8 +343,8 @@ pub const MOVED_CREDENTIALS: &str = "its preset now reads from another host, and
 /// (`${secret:…}` in its own `config`) to another host than `approved`, the definition it ran
 /// with (#70). Those were approved for that host: an inherited move (a release's preset) never
 /// takes them along unasked. Only a save that sets the address here or changes its preset (or
-/// module) does: a load keeps the last definition, any other save keeps the last source
-/// ([`kept_source`]), and so does a restore of a document that ran on it.
+/// module) does: a load keeps the last definition, and any other save keeps the last source
+/// ([`kept_source`]).
 pub fn moves_credentials(
     modules: &crate::modules::Catalogues,
     approved: &FeedProviderDef,

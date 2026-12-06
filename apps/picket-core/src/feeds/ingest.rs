@@ -1839,8 +1839,7 @@ impl IngestJob {
                 let (ch, bundles, source_ok) = published.value;
                 alerts.committed(&ch);
                 // On the writer, right after the commit: the UI's `feed_run` notes follow commit
-                // order, so a run stored before a config restore goes out before its `restore`
-                // event (`web::events` module docs; core.md §2).
+                // order (`web::events` module docs).
                 coalesced.feed_run(event);
                 Ok::<_, anyhow::Error>((ch, bundles, source_ok))
             })

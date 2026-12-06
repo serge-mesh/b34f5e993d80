@@ -1008,11 +1008,6 @@ async fn crud_validation_pending_and_secrets() {
     assert_eq!(r.status(), StatusCode::NOT_FOUND);
     let e: Value = r.json().await.unwrap();
     assert_eq!(e["error"]["code"], "not_found");
-    // The config export names secrets, never their values (core.md §2).
-    let r = get(&c, "/api/ui/v1/config/export", Some(&pw)).await;
-    assert_eq!(r.status(), StatusCode::OK);
-    let x = r.text().await.unwrap();
-    assert!(x.contains("am_rt") && !x.contains("s3cr3t-value"));
 }
 
 #[tokio::test(flavor = "multi_thread")]

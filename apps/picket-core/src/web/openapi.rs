@@ -1272,9 +1272,13 @@ mod tooltip_tests {
             assert!(s.get(name).is_some(), "{t}: {data}");
         }
         let frame = serde_json::to_string(&s["UiEventFrame"]).unwrap();
-        for t in ["restore", "temp_allow", "dnssec"] {
+        for t in ["temp_allow", "dnssec"] {
             assert!(frame.contains(t), "{t}");
         }
+        assert!(
+            !frame.contains("\"restore\""),
+            "an instance recovery restarts core: no event"
+        );
         assert!(s["TempAllowView"]["properties"]["state"].is_object());
         assert!(s["Device"]["properties"]["macs"].is_object());
     }
@@ -1344,8 +1348,8 @@ mod tooltip_tests {
 
     /// The UI follow-ups F1, F2, F4, F6, F8, F9 and F10 (api.md §7: the UI's types are generated
     /// from the document): the settings 409 names both codes; Alert.edge says what null means;
-    /// LancaEvent.event is an enum (`rotated` alone) and names the previous root; rotate_from is nullable; the
-    /// restore response carries its generation; the new events are in the union; and no
+    /// LancaEvent.event is an enum (`rotated` alone) and names the previous root; rotate_from is nullable; a
+    /// recovery's operation and the dataset are typed; the new events are in the union; and no
     /// description says the LAN CA zones are fixed at init, or misdescribes the cross-check queue
     /// or the issues "page".
     #[test]
@@ -1385,14 +1389,10 @@ mod tooltip_tests {
             s["SettingsPatch"]["properties"]["lanca"]["properties"]["rotate_from"]["type"],
             serde_json::json!(["string", "null"])
         );
-        // F8
-        assert!(s["RestoreResult"]["properties"]["generation"].is_object());
-        assert!(
-            s["RestoreResult"]["required"]
-                .as_array()
-                .unwrap()
-                .contains(&serde_json::json!("generation"))
-        );
+        // F8: the recovery's operation says where it stands (decision record 0240).
+        assert!(s["Operation"]["properties"]["phase"].is_object());
+        assert!(s["RecoveryView"]["properties"]["dataset"].is_object());
+        assert!(s["IdentityInfo"]["properties"]["dataset"].is_object());
         // F9
         let frame = text(&s["UiEventFrame"]);
         for (t, data) in [
@@ -1551,21 +1551,6 @@ mod tooltip_tests {
                 "DryRun",
                 Some("started_at"),
                 format!("{} minutes", crate::compiler::tier::DRY_RUN_HOLD.as_secs() / 60),
-            ),
-            (
-                "ExportDocument",
-                Some("format_version"),
-                format!("writes {}", crate::config::export::FORMAT_VERSION),
-            ),
-            (
-                "RestoreResult",
-                Some("warnings"),
-                format!("at most {}", crate::config::export::MAX_RESTORE_WARNINGS),
-            ),
-            (
-                "B64File",
-                None,
-                format!("at most {} bytes", crate::config::export::CHUNK_BYTES),
             ),
         ] {
             let t = desc(schema, field);

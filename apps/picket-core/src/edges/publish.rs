@@ -320,7 +320,7 @@ impl Decision {
                 r.total, r.budget, r.overlay, r.overlay_budget
             )),
             (None, Some(b)) => Some(format!(
-                "Restore-held bundle {b} exceeds the edge's budgets. The first configuration is waiting. The bundles need {} of {} available bytes and the overlays need {} of {}.",
+                "Bundle {b} doesn't fit the edge's memory budgets. The first configuration is waiting. The bundles need {} of {} available bytes and the overlays need {} of {}.",
                 r.total, r.budget, r.overlay, r.overlay_budget
             )),
             _ => None,
@@ -596,8 +596,7 @@ impl Publisher {
             .hello
             .as_ref()
             .filter(|_| live.hello_key.as_ref() == Some(&def.key));
-        let mut bundle_heads = shared.bundle_heads.clone();
-        shared.with_holds(edge, &mut bundle_heads);
+        let bundle_heads = shared.bundle_heads.clone();
         Ok(EdgeState {
             lookup_modules: hello.map(|h| h.lookup_modules.clone()),
             bundle_heads,
@@ -644,7 +643,7 @@ impl Publisher {
             let current = self.current(edge);
             let named = current.as_ref().map(|p| &p.manifest.bundles);
             // Both budgets, against what the edge would run (bundles.md §2 Budget, §5).
-            let resolved = crate::compiler::budget::resolve_with_restore(
+            let resolved = crate::compiler::budget::resolve(
                 &crate::compiler::budget::Budgets {
                     sets: shared.verdict_overlays.clone(),
                     verdict_directories: shared.verdict_directories,
@@ -658,7 +657,6 @@ impl Publisher {
                 named,
                 &shared.head_sizes,
                 &shared.overlay_parts,
-                shared.held.get(edge),
             );
             for (b, parts) in &resolved.compact {
                 compact
@@ -719,7 +717,7 @@ impl Publisher {
                 },
             };
             if let Some(p) = current.filter(|p| p.id == cand.manifest_id) {
-                // The same manifest; what it lacks may be known better now (a restored one).
+                // The same manifest; what it lacks may be known better now (one read back at start).
                 let r = &cand.r;
                 let now = (
                     &r.missing_heads,
@@ -1217,38 +1215,21 @@ pub struct SharedInputs {
     pub release: Option<crate::edges::render::ReleaseInput>,
     /// The LAN CA's current root (`EdgeConfig.lanca_root`, core.md §11).
     pub lanca_root: String,
-    /// After a config restore: edge → bundle → the head that edge ran, named until the bundle's
-    /// downloaded feeds have their first runs (core.md §2; [`crate::config::export::holds`]).
-    pub held: BTreeMap<String, BTreeMap<String, String>>,
 }
 
 impl SharedInputs {
-    /// `heads` with the restore's held heads for `edge` in place of the current ones.
-    pub fn with_holds(&self, edge: &str, heads: &mut BTreeMap<String, String>) {
-        if let Some(h) = self.held.get(edge) {
-            for (b, head) in h {
-                if self.needed.contains(b) {
-                    heads.insert(b.clone(), head.clone());
-                }
-            }
-        }
-    }
-
-    /// The inputs the publisher renders `model` with now. The restore's holds that ended under
-    /// `model` are deleted ([`crate::config::export::prune_holds`]), so `model` must be the
-    /// committed one.
+    /// The inputs the publisher renders `model` with now.
     pub async fn load(state: &AppState, model: &crate::config::Model) -> CoreResult<Self> {
-        Self::load_with(state, model, true).await
+        Self::load_with(state, model).await
     }
 
-    /// [`SharedInputs::load`] that writes nothing, for previews and reads: a model that is never
-    /// committed (the impact preview's) must not end a restore's holds. It renders the same, as
-    /// a render reads only the holds still in force under `model`.
+    /// [`SharedInputs::load`] for previews and reads (the impact preview's model, never
+    /// committed): the same inputs, as a render reads them.
     pub async fn peek(state: &AppState, model: &crate::config::Model) -> CoreResult<Self> {
-        Self::load_with(state, model, false).await
+        Self::load_with(state, model).await
     }
 
-    async fn load_with(state: &AppState, model: &crate::config::Model, prune: bool) -> CoreResult<Self> {
+    async fn load_with(state: &AppState, model: &crate::config::Model) -> CoreResult<Self> {
         // The model's references, and those of each edge's served config: a held config
         // (`render::keep`) may name a secret the model no longer references (a provider moved
         // to another one, or detached), and its edge keeps using that value until the hold ends.
@@ -1278,28 +1259,6 @@ impl SharedInputs {
         let needed = crate::edges::render::edge_bundles(model);
         let needed2 = needed.clone();
         let sync: BTreeSet<_> = crate::lookups::sync_providers(model).into_iter().collect();
-        let m2 = model.clone();
-        let (held, rows) = state
-            .db
-            .read(move |c| {
-                let held = crate::config::export::holds(c, &m2)?;
-                let rows: i64 = c.query_row("SELECT count(*) FROM restore_holds", [], |r| r.get(0))?;
-                Ok::<_, CoreError>((held, rows))
-            })
-            .await?;
-        let live: usize = held.values().map(BTreeMap::len).sum();
-        if prune && usize::try_from(rows).unwrap_or(0) > live {
-            // Holds whose bundles' downloaded feeds have their first runs now end.
-            let h2 = held.clone();
-            state
-                .db
-                .write(move |c| Ok::<_, CoreError>(crate::config::export::prune_holds(c, &h2)?))
-                .await?;
-        }
-        let held_named: Vec<(String, String)> = held
-            .values()
-            .flat_map(|m| m.iter().map(|(b, h)| (b.clone(), h.clone())))
-            .collect();
         let (
             bundle_heads,
             verdict_sets,
@@ -1313,7 +1272,6 @@ impl SharedInputs {
             .read(move |c| {
                 let heads = current_bundle_heads(c)?;
                 let mut all = named;
-                all.extend(held_named);
                 all.extend(heads.iter().map(|(b, h)| (b.clone(), h.clone())));
                 let sizes = crate::compiler::store::head_sizes(c, &all)?;
                 let parts = crate::compiler::store::overlay_parts(c, needed2.iter())?;
@@ -1350,16 +1308,13 @@ impl SharedInputs {
             verdict_directories,
             release: state.edges.releases.offer(),
             lanca_root: state.lanca.load().fingerprint(),
-            held,
         })
     }
 }
 
 /// The bundle heads core names before per-edge budgets: each bundle's current head (the version
 /// its last build published, `bundle_builds.head_id`). Per edge, [`crate::compiler::budget`] keeps
-/// an edge on its head where a newer one would pass its `bundle_budget_mib`, and after a config
-/// restore [`SharedInputs::with_holds`] keeps the heads each edge ran until the bundle's
-/// downloaded feeds have their first runs (core.md §2).
+/// an edge on its head where a newer one would pass its `bundle_budget_mib`.
 pub fn current_bundle_heads(c: &Connection) -> rusqlite::Result<BTreeMap<String, String>> {
     crate::compiler::store::current_heads(c)
 }

@@ -988,30 +988,6 @@ impl KeyRegistry {
         old
     }
 
-    /// Every view goes (a config restore deleted every row): the files with their last reader,
-    /// the directories once empty; the damage marks with them.
-    pub fn forget_all(&self) {
-        let views: Vec<Arc<KeySetView>> = self
-            .inner
-            .views
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .drain()
-            .map(|(_, v)| v)
-            .collect();
-        for v in views {
-            for f in v.files() {
-                f.doom_with_dir();
-            }
-            if let Some(dir) = v.dir {
-                drop(v);
-                #[expect(clippy::let_underscore_must_use, reason = "best-effort filesystem cleanup")]
-                let _ = self.inner.fs.remove_dir(&self.bundle_dir(dir));
-            }
-        }
-        lock(&self.inner.damaged).clear();
-    }
-
     /// Marks a bundle's key set damaged: its next build is a full one. True when the mark is
     /// new (the first damage found since the set was last whole).
     pub fn mark_damaged(&self, bundle: &str, why: &str) -> bool {

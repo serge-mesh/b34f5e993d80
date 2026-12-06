@@ -75,7 +75,7 @@ use super::record::{self, Rec};
 use super::replay::{
     BundleAt, CandKey, ClientCtx, PublishedConfig, PublishedRevision, ReplayCaches, Value, load_revision,
 };
-use crate::alerts::{Changes, RaiseSpec, Severity};
+use crate::alerts::{Alerts, Changes, RaiseSpec, Severity};
 use crate::config::model::Model;
 use crate::lookups::verdict_sets::BlobPages;
 use crate::state::AppState;
@@ -1704,9 +1704,6 @@ impl PartitionCache {
 /// [`PAGE_LIMIT`] unevaluated records); returns how many window steps succeeded. Errors on one
 /// window are isolated, logged and backed off so later windows still run in the same turn.
 pub async fn run_pending(state: &AppState) -> Result<usize> {
-    if state.restore.logs_pending() {
-        return Ok(0);
-    }
     // Deletions a failure or a restart left (decision record 0043).
     drop_pending_transition_only(state, None).await;
     let now_s = crate::util::ts(&state.clock.now());
@@ -2040,7 +2037,6 @@ async fn check_window(
     if let Some(lcursor) = w.leftover_cursor.clone() {
         return reclassify_window_leftovers(state, cache, w, lcursor).await;
     }
-    let generation = state.restore.generation();
     let model = match state.config.model().await {
         Ok(m) => m,
         Err(e) => return (Some(cache), Err(e.into())),
@@ -2067,17 +2063,11 @@ async fn check_window(
         Err(e) => return (Some(cache), Err(e)),
     };
 
-    let res = check_window_records(state, generation, model, w, page).await;
+    let res = check_window_records(state, model, w, page).await;
     (Some(cache), res)
 }
 
-async fn check_window_records(
-    state: &AppState,
-    generation: u64,
-    model: Model,
-    w: WindowRow,
-    page: WindowPage,
-) -> Result<()> {
+async fn check_window_records(state: &AppState, model: Model, w: WindowRow, page: WindowPage) -> Result<()> {
     let WindowPage {
         records,
         has_more,
@@ -2106,8 +2096,6 @@ async fn check_window_records(
 
     // 3. Commit paginated window progress, alerts and one-shot evidence in one core.db transaction.
     let settings = state.settings();
-    let per_alert = settings.alerts.evidence_per_alert;
-    let total_bytes = u64::from(settings.alerts.evidence_total_mib) * 1024 * 1024;
     let edge_name = state
         .edges
         .hub
@@ -2115,17 +2103,15 @@ async fn check_window_records(
         .unwrap_or_else(|| w.edge_id.clone());
     let alerts = state.alerts.clone();
     let an = state.analysis.clone();
-    let restore = state.restore.clone();
     let now_s = crate::util::now_ts();
+    let per_alert = settings.alerts.evidence_per_alert;
+    let total_bytes = u64::from(settings.alerts.evidence_total_mib) * 1024 * 1024;
 
     let edge_id = w.edge_id.clone();
     let attempt_id = w.attempt_id.clone();
     let (ch, drop_after) = state
         .db
         .write(move |c| {
-            if restore.logs_pending() || !restore.is_current(generation) {
-                return Ok::<_, anyhow::Error>((Changes::default(), false));
-            }
             let tx = c.transaction()?;
             // Guard against concurrent deletion, cursor reset, or revision/leftover metadata
             // updates while we were replaying.
@@ -2136,71 +2122,11 @@ async fn check_window_records(
             // earlier batch's core.db write lost come back here (decision record 0043).
             let mut w = w;
             if !totals.is_empty() {
-                let cur: String = tx.query_row(
-                    "SELECT transition_counts_json FROM activation_windows WHERE edge_id = ?1 AND attempt_id = ?2",
-                    params![w.edge_id, w.attempt_id],
-                    |r| r.get(0),
-                )?;
-                let (json, kept, not_kept) = merge_transition_counts(&cur, &totals);
-                tx.execute(
-                    "UPDATE activation_windows
-                     SET transition_counts_json = ?3, transition_only_count = ?4,
-                         transition_only_not_kept = ?5
-                     WHERE edge_id = ?1 AND attempt_id = ?2",
-                    params![w.edge_id, w.attempt_id, json, kept, not_kept],
-                )?;
-                w.not_kept = not_kept;
+                w.not_kept = merge_page_totals(&tx, &w, &totals)?;
             }
-
-            let mut ch = Changes::default();
-            let mut touched = Touched::default();
-            let mut freed = 0u64;
-
             if outcome.unavailable.is_some() {
-                let new_status = if w.status == STATUS_OPEN {
-                    STATUS_OPEN
-                } else {
-                    STATUS_UNAVAILABLE
-                };
-                let mut deleted_any = false;
-                if w.reset_alerts {
-                    // Reconcile stale alerts and evidence produced before late-arriving endpoints
-                    // reset the scan, even when the newly supplied revision is unavailable.
-                    for kind in ["transition_false_block", "transition_false_allow"] {
-                        let key = format!("{kind}:{}:{}", w.edge_id, w.attempt_id);
-                        if alerts.delete_by_key_in(&tx, &key, &mut ch)? {
-                            deleted_any = true;
-                        }
-                    }
-                }
-                tx.execute(
-                    "UPDATE activation_windows
-                     SET status = CASE WHEN dirty = ?3 THEN ?4 ELSE status END,
-                         dirty = CASE WHEN dirty = ?3 THEN 0 ELSE dirty END,
-                         scan_hour = NULL,
-                         first_query_at = CASE
-                             WHEN ?6 IS NOT NULL THEN min(coalesce(first_query_at, ?6), ?6)
-                             ELSE first_query_at
-                         END,
-                         last_query_at = CASE
-                             WHEN ?7 IS NOT NULL THEN max(coalesce(last_query_at, ?7), ?7)
-                             ELSE last_query_at
-                         END,
-                         reset_alerts = 0,
-                         error_count = 0,
-                         retry_after = NULL,
-                         checked_at = ?5
-                     WHERE edge_id = ?1 AND attempt_id = ?2",
-                    params![
-                        w.edge_id,
-                        w.attempt_id,
-                        w.dirty,
-                        new_status,
-                        now_s,
-                        outcome.min_query_ts,
-                        outcome.max_query_ts,
-                    ],
-                )?;
+                let mut ch = Changes::default();
+                let deleted_any = mark_unavailable(&tx, &alerts, &w, &outcome, &now_s, &mut ch)?;
                 tx.commit()?;
                 if deleted_any {
                     an.capture.forget_count();
@@ -2208,263 +2134,414 @@ async fn check_window_records(
                 alerts.committed(&ch);
                 return Ok((ch, false));
             }
-
-            let mut snapshot_attempted = false;
-            let mut drop_after = false;
-            let commit_res: Result<()> = (|| {
-                let total_checked = w
-                    .checked_count
-                    .saturating_add(i64::try_from(outcome.checked).unwrap_or(i64::MAX));
-                let total_determined = w
-                    .determined_count
-                    .saturating_add(i64::try_from(outcome.determined).unwrap_or(i64::MAX));
-                let total_indeterminate = w
-                    .indeterminate_count
-                    .saturating_add(i64::try_from(outcome.indeterminate).unwrap_or(i64::MAX));
-                let total_fb = w
-                    .false_block_count
-                    .saturating_add(i64::try_from(outcome.false_blocks.len()).unwrap_or(i64::MAX));
-                let total_fa = w
-                    .false_allow_count
-                    .saturating_add(i64::try_from(outcome.false_allows.len()).unwrap_or(i64::MAX));
-
-                let mixed_state = w.mixed_state || outcome.mixed_state;
-                let mut mixed_revs = w.mixed_state_revisions.clone();
-                mixed_revs.extend(outcome.mixed_state_revisions.iter().cloned());
-                let mixed_changed = mixed_state != w.mixed_state || mixed_revs != w.mixed_state_revisions;
-
-                let next_cursor_json =
-                    serde_json::to_string(&outcome.next_cursor).unwrap_or_else(|_| "{}".into());
-                let mixed_revs_vec: Vec<String> = mixed_revs.into_iter().collect();
-                let mixed_revs_json =
-                    serde_json::to_string(&mixed_revs_vec).unwrap_or_else(|_| "[]".into());
-
-                // Only clear `dirty` and finalize a closed window when the page exhausted every
-                // retained partition and no concurrent event/log bumped `dirty`. If an earlier
-                // leftover reclassification hit an unavailable leftover revision, keep the closed
-                // window `unavailable` rather than promoting it to `checked`.
-                let finished_all_pages = !has_more;
-                let next_status = if w.status == STATUS_OPEN {
-                    STATUS_OPEN
-                } else if finished_all_pages {
-                    if w.leftover_unavailable {
-                        STATUS_UNAVAILABLE
-                    } else {
-                        STATUS_CHECKED
-                    }
-                } else {
-                    STATUS_PENDING
-                };
-
-                tx.execute(
-                    "UPDATE activation_windows
-                     SET status = CASE WHEN ?14 AND dirty = ?3 AND leftover_cursor_json IS NULL THEN ?4 ELSE status END,
-                         dirty = CASE WHEN ?14 AND dirty = ?3 AND leftover_cursor_json IS NULL THEN 0 ELSE dirty END,
-                         cursor_json = ?5,
-                         scan_hour = CASE WHEN dirty = ?3 THEN ?17 ELSE NULL END,
-                         first_query_at = CASE
-                             WHEN ?15 IS NOT NULL THEN min(coalesce(first_query_at, ?15), ?15)
-                             ELSE first_query_at
-                         END,
-                         last_query_at = CASE
-                             WHEN ?16 IS NOT NULL THEN max(coalesce(last_query_at, ?16), ?16)
-                             ELSE last_query_at
-                         END,
-                         reset_alerts = 0,
-                         error_count = 0,
-                         retry_after = NULL,
-                         checked_count = ?6,
-                         determined_count = ?7,
-                         indeterminate_count = ?8,
-                         false_block_count = ?9,
-                         false_allow_count = ?10,
-                         mixed_state = ?11,
-                         mixed_state_revisions_json = ?12,
-                         checked_at = ?13
-                     WHERE edge_id = ?1 AND attempt_id = ?2",
-                    params![
-                        w.edge_id,
-                        w.attempt_id,
-                        w.dirty,
-                        next_status,
-                        next_cursor_json,
-                        total_checked,
-                        total_determined,
-                        total_indeterminate,
-                        total_fb,
-                        total_fa,
-                        i64::from(mixed_state),
-                        mixed_revs_json,
-                        now_s,
-                        finished_all_pages,
-                        outcome.min_query_ts,
-                        outcome.max_query_ts,
-                        next_scan_hour,
-                    ],
-                )?;
-                // The transition-only rows the replay is done with go once the closed window is
-                // checked and final (decision record 0043). The status is read here, in the same
-                // transaction, so a late record that re-dirtied the window keeps them; and what
-                // to delete is recorded with it, so a failure or a restart can't forget it.
-                let checked = tx
-                    .query_row(
-                        "SELECT status FROM activation_windows WHERE edge_id = ?1 AND attempt_id = ?2",
-                        params![w.edge_id, w.attempt_id],
-                        |r| r.get::<_, String>(0),
-                    )
-                    .optional()?
-                    .is_some_and(|st| st == STATUS_CHECKED);
-                let to_drop: BTreeMap<&String, &i64> = outcome
-                    .next_cursor
-                    .iter()
-                    .filter(|(k, _)| k.ends_with(TRANSITION_KEY_SUFFIX))
-                    .collect();
-                if checked && window_is_final(&w) && !to_drop.is_empty() {
-                    // A window with false blocks keeps its blocked records: a late predecessor's
-                    // leftover revision re-reads them to tell a mixed state
-                    // ([`reclassify_window_leftovers`]), whenever it arrives.
-                    tx.execute(
-                        "UPDATE activation_windows
-                         SET transition_drop_json = ?3, transition_dropped = 1,
-                             transition_keep_blocks = ?4
-                         WHERE edge_id = ?1 AND attempt_id = ?2",
-                        params![
-                            w.edge_id,
-                            w.attempt_id,
-                            serde_json::to_string(&to_drop).unwrap_or_else(|_| "{}".into()),
-                            i64::from(total_fb > 0)
-                        ],
-                    )?;
-                    drop_after = true;
-                }
-
-                if w.reset_alerts {
-                    // Reconcile stale alerts and evidence produced before late-arriving endpoints
-                    // reset the scan; any genuine violations in the corrected replay are raised below.
-                    let mut deleted_any = false;
-                    for kind in ["transition_false_block", "transition_false_allow"] {
-                        let key = format!("{kind}:{}:{}", w.edge_id, w.attempt_id);
-                        if alerts.delete_by_key_in(&tx, &key, &mut ch)? {
-                            deleted_any = true;
-                        }
-                    }
-                    if deleted_any {
-                        an.capture.forget_count();
-                    }
-                }
-
-                if !outcome.false_blocks.is_empty() {
-                    let (title, details) = false_block_summary(
-                        &edge_name,
-                        &w,
-                        total_checked,
-                        total_determined,
-                        total_indeterminate,
-                        total_fb,
-                        mixed_state,
-                        &mixed_revs_vec,
-                    );
-                    let spec = RaiseSpec::new(
-                        "transition_false_block",
-                        Severity::Warning,
-                        format!("transition_false_block:{}:{}", w.edge_id, w.attempt_id),
-                        title,
-                        details,
-                    )
-                    .edge(&w.edge_id);
-                    if let Some(alert) = alerts.raise_exact_count_in(&tx, &spec, total_fb, &mut ch)? {
-                        snapshot_attempted = true;
-                        freed = freed.saturating_add(an.capture.snapshot_in(
-                            &tx,
-                            alert.id,
-                            &outcome.false_blocks,
-                            per_alert,
-                            total_bytes,
-                            &mut touched,
-                        )?);
-                    }
-                } else if total_fb > 0 && (outcome.checked > 0 || mixed_changed || finished_all_pages) {
-                    // No new violations on this page: refresh summary counts and boundary metadata
-                    // (`closed_at`, `close_reason`) in place without incrementing `count`,
-                    // reopening a resolved alert, or recounting evidence.
-                    let (title, details) = false_block_summary(
-                        &edge_name,
-                        &w,
-                        total_checked,
-                        total_determined,
-                        total_indeterminate,
-                        total_fb,
-                        mixed_state,
-                        &mixed_revs_vec,
-                    );
-                    let key = format!("transition_false_block:{}:{}", w.edge_id, w.attempt_id);
-                    alerts.update_summary_in(&tx, &key, &title, &details, &mut ch)?;
-                }
-
-                if !outcome.false_allows.is_empty() {
-                    let (title, details) = false_allow_summary(
-                        &edge_name,
-                        &w,
-                        total_checked,
-                        total_determined,
-                        total_indeterminate,
-                        total_fa,
-                    );
-                    let spec = RaiseSpec::new(
-                        "transition_false_allow",
-                        Severity::Warning,
-                        format!("transition_false_allow:{}:{}", w.edge_id, w.attempt_id),
-                        title,
-                        details,
-                    )
-                    .edge(&w.edge_id);
-                    if let Some(alert) = alerts.raise_exact_count_in(&tx, &spec, total_fa, &mut ch)? {
-                        snapshot_attempted = true;
-                        freed = freed.saturating_add(an.capture.snapshot_in(
-                            &tx,
-                            alert.id,
-                            &outcome.false_allows,
-                            per_alert,
-                            total_bytes,
-                            &mut touched,
-                        )?);
-                    }
-                } else if total_fa > 0 && (outcome.checked > 0 || finished_all_pages) {
-                    let (title, details) = false_allow_summary(
-                        &edge_name,
-                        &w,
-                        total_checked,
-                        total_determined,
-                        total_indeterminate,
-                        total_fa,
-                    );
-                    let key = format!("transition_false_allow:{}:{}", w.edge_id, w.attempt_id);
-                    alerts.update_summary_in(&tx, &key, &title, &details, &mut ch)?;
-                }
-
-                tx.commit()?;
-                Ok(())
-            })();
-            if let Err(e) = commit_res {
-                if snapshot_attempted {
+            let cx = PageCtx {
+                alerts: &alerts,
+                capture: &an.capture,
+                edge_name: &edge_name,
+                per_alert,
+                total_bytes,
+                now_s: &now_s,
+                has_more,
+                next_scan_hour: next_scan_hour.as_deref(),
+            };
+            let mut p = PageCommit::default();
+            let res = commit_page(&tx, &cx, &w, &outcome, &mut p).and_then(|()| Ok(tx.commit()?));
+            if let Err(e) = res {
+                if p.snapshot_attempted {
                     an.capture.forget_count();
                 }
                 return Err(e);
             }
-            if freed > 0 {
-                an.capture.release(freed);
+            if p.freed > 0 {
+                an.capture.release(p.freed);
             }
-            alerts.committed(&ch);
-            if !touched.is_empty() {
-                alerts.evidence_changed(c, &touched);
+            alerts.committed(&p.ch);
+            if !p.touched.is_empty() {
+                alerts.evidence_changed(c, &p.touched);
             }
-            Ok((ch, drop_after))
+            Ok((p.ch, p.drop_after))
         })
         .await?;
 
     state.alerts.announce(ch);
     if drop_after {
         drop_pending_transition_only(state, Some((&edge_id, &attempt_id))).await;
+    }
+    Ok(())
+}
+
+/// Merges a page's transition-only totals into its window's counts; the window's records not kept.
+fn merge_page_totals(
+    tx: &Transaction<'_>,
+    w: &WindowRow,
+    totals: &BTreeMap<String, (i64, i64)>,
+) -> Result<i64> {
+    let cur: String = tx.query_row(
+        "SELECT transition_counts_json FROM activation_windows WHERE edge_id = ?1 AND attempt_id = ?2",
+        params![w.edge_id, w.attempt_id],
+        |r| r.get(0),
+    )?;
+    let (json, kept, not_kept) = merge_transition_counts(&cur, totals);
+    tx.execute(
+        "UPDATE activation_windows
+         SET transition_counts_json = ?3, transition_only_count = ?4,
+             transition_only_not_kept = ?5
+         WHERE edge_id = ?1 AND attempt_id = ?2",
+        params![w.edge_id, w.attempt_id, json, kept, not_kept],
+    )?;
+    Ok(not_kept)
+}
+
+/// Deletes a window's transition alerts (a reset scan raises them again from the corrected
+/// replay); whether one was deleted.
+fn delete_window_alerts(
+    tx: &Transaction<'_>,
+    alerts: &Alerts,
+    w: &WindowRow,
+    ch: &mut Changes,
+) -> Result<bool> {
+    let mut deleted_any = false;
+    for kind in ["transition_false_block", "transition_false_allow"] {
+        let key = format!("{kind}:{}:{}", w.edge_id, w.attempt_id);
+        if alerts.delete_by_key_in(tx, &key, ch)? {
+            deleted_any = true;
+        }
+    }
+    Ok(deleted_any)
+}
+
+/// A page whose replay found a revision unavailable: the window waits (an open one stays open),
+/// its stale alerts go when its scan was reset; whether one went.
+fn mark_unavailable(
+    tx: &Transaction<'_>,
+    alerts: &Alerts,
+    w: &WindowRow,
+    outcome: &CheckOutcome,
+    now_s: &str,
+    ch: &mut Changes,
+) -> Result<bool> {
+    let new_status = if w.status == STATUS_OPEN {
+        STATUS_OPEN
+    } else {
+        STATUS_UNAVAILABLE
+    };
+    // Reconcile stale alerts and evidence produced before late-arriving endpoints reset the scan,
+    // even when the newly supplied revision is unavailable.
+    let deleted_any = w.reset_alerts && delete_window_alerts(tx, alerts, w, ch)?;
+    tx.execute(
+        "UPDATE activation_windows
+         SET status = CASE WHEN dirty = ?3 THEN ?4 ELSE status END,
+             dirty = CASE WHEN dirty = ?3 THEN 0 ELSE dirty END,
+             scan_hour = NULL,
+             first_query_at = CASE
+                 WHEN ?6 IS NOT NULL THEN min(coalesce(first_query_at, ?6), ?6)
+                 ELSE first_query_at
+             END,
+             last_query_at = CASE
+                 WHEN ?7 IS NOT NULL THEN max(coalesce(last_query_at, ?7), ?7)
+                 ELSE last_query_at
+             END,
+             reset_alerts = 0,
+             error_count = 0,
+             retry_after = NULL,
+             checked_at = ?5
+         WHERE edge_id = ?1 AND attempt_id = ?2",
+        params![
+            w.edge_id,
+            w.attempt_id,
+            w.dirty,
+            new_status,
+            now_s,
+            outcome.min_query_ts,
+            outcome.max_query_ts,
+        ],
+    )?;
+    Ok(deleted_any)
+}
+
+/// What a replayed page is committed with ([`commit_page`]).
+struct PageCtx<'a> {
+    alerts: &'a Alerts,
+    capture: &'a super::evidence::Capture,
+    edge_name: &'a str,
+    per_alert: u32,
+    total_bytes: u64,
+    now_s: &'a str,
+    has_more: bool,
+    next_scan_hour: Option<&'a str>,
+}
+
+/// What committing a replayed page did ([`commit_page`]).
+#[derive(Default)]
+struct PageCommit {
+    ch: Changes,
+    touched: Touched,
+    /// Evidence bytes freed.
+    freed: u64,
+    /// Whether evidence was snapshotted (its count is forgotten when the commit fails).
+    snapshot_attempted: bool,
+    /// Whether the window's transition-only rows are to be dropped after the commit.
+    drop_after: bool,
+}
+
+/// A window's totals once a replayed page is added.
+struct PageTotals {
+    checked: i64,
+    determined: i64,
+    indeterminate: i64,
+    false_blocks: i64,
+    false_allows: i64,
+    mixed_state: bool,
+    mixed_revs: Vec<String>,
+    mixed_changed: bool,
+    /// The page exhausted every retained partition.
+    finished: bool,
+}
+
+impl PageTotals {
+    fn of(w: &WindowRow, outcome: &CheckOutcome, has_more: bool) -> Self {
+        let add = |n: i64, more: usize| n.saturating_add(i64::try_from(more).unwrap_or(i64::MAX));
+        let mixed_state = w.mixed_state || outcome.mixed_state;
+        let mut mixed_revs = w.mixed_state_revisions.clone();
+        mixed_revs.extend(outcome.mixed_state_revisions.iter().cloned());
+        let mixed_changed = mixed_state != w.mixed_state || mixed_revs != w.mixed_state_revisions;
+        Self {
+            checked: add(w.checked_count, outcome.checked),
+            determined: add(w.determined_count, outcome.determined),
+            indeterminate: add(w.indeterminate_count, outcome.indeterminate),
+            false_blocks: add(w.false_block_count, outcome.false_blocks.len()),
+            false_allows: add(w.false_allow_count, outcome.false_allows.len()),
+            mixed_state,
+            mixed_revs: mixed_revs.into_iter().collect(),
+            mixed_changed,
+            finished: !has_more,
+        }
+    }
+}
+
+/// Commits a replayed page: the window's progress, the drop of the transition-only rows it is
+/// done with, and its alerts with their evidence.
+fn commit_page(
+    tx: &Transaction<'_>,
+    cx: &PageCtx<'_>,
+    w: &WindowRow,
+    outcome: &CheckOutcome,
+    p: &mut PageCommit,
+) -> Result<()> {
+    let t = PageTotals::of(w, outcome, cx.has_more);
+    write_progress(tx, cx, w, outcome, &t)?;
+    p.drop_after = mark_transition_drop(tx, w, outcome, t.false_blocks)?;
+    // Reconcile stale alerts and evidence produced before late-arriving endpoints reset the scan;
+    // any genuine violations in the corrected replay are raised below.
+    if w.reset_alerts && delete_window_alerts(tx, cx.alerts, w, &mut p.ch)? {
+        cx.capture.forget_count();
+    }
+    raise_false_blocks(tx, cx, w, outcome, &t, p)?;
+    raise_false_allows(tx, cx, w, outcome, &t, p)
+}
+
+/// Writes a window's progress after a page. Only clears `dirty` and finalizes a closed window when
+/// the page exhausted every retained partition and no concurrent event/log bumped `dirty`. If an
+/// earlier leftover reclassification hit an unavailable leftover revision, a closed window stays
+/// `unavailable` rather than being promoted to `checked`.
+fn write_progress(
+    tx: &Transaction<'_>,
+    cx: &PageCtx<'_>,
+    w: &WindowRow,
+    outcome: &CheckOutcome,
+    t: &PageTotals,
+) -> Result<()> {
+    let next_cursor_json = serde_json::to_string(&outcome.next_cursor).unwrap_or_else(|_| "{}".into());
+    let mixed_revs_json = serde_json::to_string(&t.mixed_revs).unwrap_or_else(|_| "[]".into());
+    let next_status = if w.status == STATUS_OPEN {
+        STATUS_OPEN
+    } else if !t.finished {
+        STATUS_PENDING
+    } else if w.leftover_unavailable {
+        STATUS_UNAVAILABLE
+    } else {
+        STATUS_CHECKED
+    };
+    tx.execute(
+        "UPDATE activation_windows
+         SET status = CASE WHEN ?14 AND dirty = ?3 AND leftover_cursor_json IS NULL THEN ?4 ELSE status END,
+             dirty = CASE WHEN ?14 AND dirty = ?3 AND leftover_cursor_json IS NULL THEN 0 ELSE dirty END,
+             cursor_json = ?5,
+             scan_hour = CASE WHEN dirty = ?3 THEN ?17 ELSE NULL END,
+             first_query_at = CASE
+                 WHEN ?15 IS NOT NULL THEN min(coalesce(first_query_at, ?15), ?15)
+                 ELSE first_query_at
+             END,
+             last_query_at = CASE
+                 WHEN ?16 IS NOT NULL THEN max(coalesce(last_query_at, ?16), ?16)
+                 ELSE last_query_at
+             END,
+             reset_alerts = 0,
+             error_count = 0,
+             retry_after = NULL,
+             checked_count = ?6,
+             determined_count = ?7,
+             indeterminate_count = ?8,
+             false_block_count = ?9,
+             false_allow_count = ?10,
+             mixed_state = ?11,
+             mixed_state_revisions_json = ?12,
+             checked_at = ?13
+         WHERE edge_id = ?1 AND attempt_id = ?2",
+        params![
+            w.edge_id,
+            w.attempt_id,
+            w.dirty,
+            next_status,
+            next_cursor_json,
+            t.checked,
+            t.determined,
+            t.indeterminate,
+            t.false_blocks,
+            t.false_allows,
+            i64::from(t.mixed_state),
+            mixed_revs_json,
+            cx.now_s,
+            t.finished,
+            outcome.min_query_ts,
+            outcome.max_query_ts,
+            cx.next_scan_hour,
+        ],
+    )?;
+    Ok(())
+}
+
+/// The transition-only rows the replay is done with go once the closed window is checked and
+/// final (decision record 0043). The status is read here, in the same transaction, so a late
+/// record that re-dirtied the window keeps them; and what to delete is recorded with it, so a
+/// failure or a restart can't forget it. Whether they are to go.
+fn mark_transition_drop(
+    tx: &Transaction<'_>,
+    w: &WindowRow,
+    outcome: &CheckOutcome,
+    false_blocks: i64,
+) -> Result<bool> {
+    let checked = tx
+        .query_row(
+            "SELECT status FROM activation_windows WHERE edge_id = ?1 AND attempt_id = ?2",
+            params![w.edge_id, w.attempt_id],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()?
+        .is_some_and(|st| st == STATUS_CHECKED);
+    let to_drop: BTreeMap<&String, &i64> = outcome
+        .next_cursor
+        .iter()
+        .filter(|(k, _)| k.ends_with(TRANSITION_KEY_SUFFIX))
+        .collect();
+    if !checked || !window_is_final(w) || to_drop.is_empty() {
+        return Ok(false);
+    }
+    // A window with false blocks keeps its blocked records: a late predecessor's leftover
+    // revision re-reads them to tell a mixed state ([`reclassify_window_leftovers`]), whenever it
+    // arrives.
+    tx.execute(
+        "UPDATE activation_windows
+         SET transition_drop_json = ?3, transition_dropped = 1,
+             transition_keep_blocks = ?4
+         WHERE edge_id = ?1 AND attempt_id = ?2",
+        params![
+            w.edge_id,
+            w.attempt_id,
+            serde_json::to_string(&to_drop).unwrap_or_else(|_| "{}".into()),
+            i64::from(false_blocks > 0)
+        ],
+    )?;
+    Ok(true)
+}
+
+/// Raises the window's false-block alert with the page's new ones and their evidence, or, with
+/// none new, refreshes its summary in place (`closed_at`, `close_reason`) without incrementing
+/// `count`, reopening a resolved alert, or recounting evidence.
+fn raise_false_blocks(
+    tx: &Transaction<'_>,
+    cx: &PageCtx<'_>,
+    w: &WindowRow,
+    outcome: &CheckOutcome,
+    t: &PageTotals,
+    p: &mut PageCommit,
+) -> Result<()> {
+    let refresh = t.false_blocks > 0 && (outcome.checked > 0 || t.mixed_changed || t.finished);
+    if outcome.false_blocks.is_empty() && !refresh {
+        return Ok(());
+    }
+    let (title, details) = false_block_summary(
+        cx.edge_name,
+        w,
+        t.checked,
+        t.determined,
+        t.indeterminate,
+        t.false_blocks,
+        t.mixed_state,
+        &t.mixed_revs,
+    );
+    let key = format!("transition_false_block:{}:{}", w.edge_id, w.attempt_id);
+    if outcome.false_blocks.is_empty() {
+        cx.alerts
+            .update_summary_in(tx, &key, &title, &details, &mut p.ch)?;
+        return Ok(());
+    }
+    let spec =
+        RaiseSpec::new("transition_false_block", Severity::Warning, key, title, details).edge(&w.edge_id);
+    raise_with_evidence(tx, cx, &spec, t.false_blocks, &outcome.false_blocks, p)
+}
+
+/// The false-allow alert, as [`raise_false_blocks`] does it.
+fn raise_false_allows(
+    tx: &Transaction<'_>,
+    cx: &PageCtx<'_>,
+    w: &WindowRow,
+    outcome: &CheckOutcome,
+    t: &PageTotals,
+    p: &mut PageCommit,
+) -> Result<()> {
+    let refresh = t.false_allows > 0 && (outcome.checked > 0 || t.finished);
+    if outcome.false_allows.is_empty() && !refresh {
+        return Ok(());
+    }
+    let (title, details) = false_allow_summary(
+        cx.edge_name,
+        w,
+        t.checked,
+        t.determined,
+        t.indeterminate,
+        t.false_allows,
+    );
+    let key = format!("transition_false_allow:{}:{}", w.edge_id, w.attempt_id);
+    if outcome.false_allows.is_empty() {
+        cx.alerts
+            .update_summary_in(tx, &key, &title, &details, &mut p.ch)?;
+        return Ok(());
+    }
+    let spec =
+        RaiseSpec::new("transition_false_allow", Severity::Warning, key, title, details).edge(&w.edge_id);
+    raise_with_evidence(tx, cx, &spec, t.false_allows, &outcome.false_allows, p)
+}
+
+/// Raises an alert at its exact count and snapshots the page's records as its evidence.
+fn raise_with_evidence(
+    tx: &Transaction<'_>,
+    cx: &PageCtx<'_>,
+    spec: &RaiseSpec,
+    count: i64,
+    records: &[Rec],
+    p: &mut PageCommit,
+) -> Result<()> {
+    if let Some(alert) = cx.alerts.raise_exact_count_in(tx, spec, count, &mut p.ch)? {
+        p.snapshot_attempted = true;
+        p.freed = p.freed.saturating_add(cx.capture.snapshot_in(
+            tx,
+            alert.id,
+            records,
+            cx.per_alert,
+            cx.total_bytes,
+            &mut p.touched,
+        )?);
     }
     Ok(())
 }
@@ -2491,11 +2568,8 @@ const DROP_WINDOWS: i64 = 32;
 /// hold back the others), and clears the record once every partition is done. A row a late
 /// record added past the cursor stays for the re-check it dirtied; a partition retention already
 /// deleted holds none. On a failure the record stays and the next turn tries again; nothing else
-/// reads the rows meanwhile. Each delete runs on the log writer, ordered with a config restore's
-/// deletions, and does nothing once a restore has begun or committed since: the restore deletes
-/// the windows, and a recreated partition's rowids mean nothing to the old cursor.
+/// reads the rows meanwhile. Each delete runs on the log writer.
 pub async fn drop_pending_transition_only(state: &AppState, only: Option<(&str, &str)>) {
-    let generation = state.restore.generation();
     let only = only.map(|(e, a)| (e.to_string(), a.to_string()));
     let pending: Vec<(String, String, String, bool)> = match state
         .db
@@ -2534,14 +2608,11 @@ pub async fn drop_pending_transition_only(state: &AppState, only: Option<(&str, 
             else {
                 continue;
             };
-            let (edge, attempt, gate) = (edge_id.clone(), attempt_id.clone(), state.restore.clone());
+            let (edge, attempt) = (edge_id.clone(), attempt_id.clone());
             let res = state
                 .logs
                 .writer()
                 .with_partition(hour, move |p| {
-                    if gate.logs_pending() || !gate.is_current(generation) {
-                        return Ok(false);
-                    }
                     if p.has_table(super::partition::TRANSITION_ONLY) {
                         p.conn.execute(
                             "DELETE FROM transition_only
@@ -2571,19 +2642,15 @@ pub async fn drop_pending_transition_only(state: &AppState, only: Option<(&str, 
         if !done {
             continue;
         }
-        let gate = state.restore.clone();
         let res = state
             .db
             .write(move |c| {
-                if gate.logs_pending() || !gate.is_current(generation) {
-                    return Ok::<_, anyhow::Error>(());
-                }
                 c.execute(
                     "UPDATE activation_windows SET transition_drop_json = NULL
                      WHERE edge_id = ?1 AND attempt_id = ?2 AND transition_drop_json = ?3",
                     params![edge_id, attempt_id, json],
                 )?;
-                Ok(())
+                Ok::<_, anyhow::Error>(())
             })
             .await;
         if let Err(e) = res {
@@ -2610,7 +2677,6 @@ async fn reclassify_window_leftovers(
     w: WindowRow,
     lcursor: BTreeMap<String, i64>,
 ) -> (Option<PartitionCache>, Result<()>) {
-    let generation = state.restore.generation();
     let model = match state.config.model().await {
         Ok(m) => m,
         Err(e) => return (Some(cache), Err(e.into())),
@@ -2644,13 +2710,12 @@ async fn reclassify_window_leftovers(
         Ok(p) => p,
         Err(e) => return (Some(cache), Err(e)),
     };
-    let res = reclassify_window_records(state, generation, model, w, lcursor, page).await;
+    let res = reclassify_window_records(state, model, w, lcursor, page).await;
     (Some(cache), res)
 }
 
 async fn reclassify_window_records(
     state: &AppState,
-    generation: u64,
     model: Model,
     w: WindowRow,
     lcursor: BTreeMap<String, i64>,
@@ -2685,18 +2750,14 @@ async fn reclassify_window_records(
         .name_of(&w.edge_id)
         .unwrap_or_else(|| w.edge_id.clone());
     let alerts = state.alerts.clone();
-    let restore = state.restore.clone();
     let now_s = crate::util::now_ts();
 
     let ch = state
         .db
         .write(move |c| {
-            if restore.logs_pending() || !restore.is_current(generation) {
-                return Ok::<_, anyhow::Error>(Changes::default());
-            }
             let tx = c.transaction()?;
             if !window_snapshot_unchanged(&tx, &w)? {
-                return Ok(Changes::default());
+                return Ok::<_, anyhow::Error>(Changes::default());
             }
             let mut ch = Changes::default();
 

@@ -475,9 +475,9 @@ test("linked Settings tabs stay visible and the resolver choice labels both its 
   for (const width of [1024, 390]) {
     await page.setViewportSize({ width, height: 850 });
     await page.goto("/settings?tab=export");
-    await page.getByRole("heading", { name: "Export configuration", exact: true }).waitFor();
+    await page.getByRole("heading", { name: "Back up this instance", exact: true }).waitFor();
     const active = page.getByRole("tab", { selected: true });
-    assert.equal(await active.innerText(), "Backup and restore");
+    assert.equal(await active.innerText(), "Backup and recovery");
     assert.ok(await active.evaluate(el => {
       const tab = el.getBoundingClientRect(), list = el.parentElement.getBoundingClientRect();
       return tab.left >= list.left - 1 && tab.right <= list.right + 1;
@@ -485,7 +485,7 @@ test("linked Settings tabs stay visible and the resolver choice labels both its 
   }
   await page.setViewportSize({ width: 1440, height: 900 });
   await page.reload();
-  await page.getByRole("heading", { name: "Export configuration", exact: true }).waitFor();
+  await page.getByRole("heading", { name: "Back up this instance", exact: true }).waitFor();
   await page.setViewportSize({ width: 320, height: 844 });
   await page.waitForFunction(() => {
     const tab = document.querySelector('[role="tab"][aria-selected="true"]');
@@ -506,7 +506,7 @@ test("linked Settings tabs stay visible and the resolver choice labels both its 
   await picker.click();
   await page.getByRole("dialog", { name: "Choose an upstream group" }).getByRole("button", { name: /^Cloudflare/ }).click();
   await page.setViewportSize({ width: 1280, height: 900 });
-  for (const name of ["Password", "Backup and restore"]) {
+  for (const name of ["Password", "Backup and recovery"]) {
     await page.getByRole("tab", { name, exact: true }).click();
     await page.getByRole("link", { name: "Feeds", exact: true }).click();
     const confirm = page.getByRole("alertdialog", { name: "Discard your changes?" });

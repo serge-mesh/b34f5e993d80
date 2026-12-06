@@ -25,8 +25,7 @@
 //!   newest other downloads whose run is inside `retention.raw_downloads` or is recorded by a
 //!   retained bundle version. A deleted feed's runs name none. Then the `download` and
 //!   `manual_file` blobs go that no `feed_runs` row, no `manual_files` row, no pending import
-//!   (`feed_imports`), no restored applied blob waiting for its run (`restore_applied`,
-//!   core.md §2), no feed's last check (`feed_state`) and no row of another kind naming the
+//!   (`feed_imports`), no feed's last check (`feed_state`) and no row of another kind naming the
 //!   same bytes names (`crate::blobs::unreferenced`).
 //! - **Resolved `policy_drops`** past the resolved-warnings window (`retention.safety_findings`; a
 //!   dropped rule is kept "like warninglist warnings", feeds.md §8).

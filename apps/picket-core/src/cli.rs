@@ -7,6 +7,8 @@
 //! picket-core probe URL --expect-identity SHA256:…
 //! picket-core passwd [--data-dir DIR] [--generate]
 //! picket-core edges add [--data-dir DIR] --name N --key SHA256:… [--platform unifi|debian]
+//! picket-core backup [--data-dir DIR] --output FILE
+//! picket-core recover [--data-dir DIR] --archive FILE
 //! picket-core check-feed [--format FORMAT] [--strict-hostnames] FILE
 //! picket-core openapi
 //! ```
@@ -88,6 +90,25 @@ pub enum Cmd {
         /// Generate a random password and print it.
         #[arg(long)]
         generate: bool,
+    },
+    /// Write a backup of the instance, offline (core stopped): a .tar.zst file holding key
+    /// material, to keep as private as the data directory (decision record 0240).
+    Backup {
+        #[command(flatten)]
+        dir: DataDir,
+        /// The file to write; it must not exist.
+        #[arg(long)]
+        output: PathBuf,
+    },
+    /// Validate a backup and accept it to replace the instance, offline (core stopped): the next
+    /// `picket-core run` installs it, keeping the state it replaces for 7 days (decision record
+    /// 0240). Exits 1, changing nothing, when the backup is refused.
+    Recover {
+        #[command(flatten)]
+        dir: DataDir,
+        /// The backup file (`picket-core backup`, or Settings → Backup in the UI).
+        #[arg(long)]
+        archive: PathBuf,
     },
     /// Manage edges offline.
     Edges {
@@ -179,7 +200,15 @@ fn dispatch_with_modules(cli: Cli, modules: crate::modules::Catalogues) -> Resul
         }
         Cmd::Run { dir, any_port } => {
             reexec_with_env(&dir.data_dir)?;
-            runtime()?.block_on(crate::run::run_with_modules(dir.data_dir, any_port, modules))
+            let rt = runtime()?;
+            let stopped = rt.block_on(crate::run::run_with_modules(dir.data_dir, any_port, modules))?;
+            // Every task and blocking job of this run ends (or is given up on) before a restart
+            // replaces the process.
+            rt.shutdown_timeout(RUNTIME_SHUTDOWN);
+            match stopped {
+                crate::run::Stopped::Signal => Ok(()),
+                crate::run::Stopped::Restart => Err(crate::run::reexec()),
+            }
         }
         Cmd::Identity { dir } => {
             let fp =
@@ -215,6 +244,8 @@ fn dispatch_with_modules(cli: Cli, modules: crate::modules::Catalogues) -> Resul
             }
         }
         Cmd::Passwd { dir, generate } => passwd(&dir.data_dir, generate),
+        Cmd::Backup { dir, output } => backup(&dir.data_dir, &output),
+        Cmd::Recover { dir, archive } => recover(&dir.data_dir, &archive, &modules),
         Cmd::Edges {
             cmd:
                 EdgesCmd::Add {
@@ -273,6 +304,9 @@ fn dispatch_with_modules(cli: Cli, modules: crate::modules::Catalogues) -> Resul
         }
     }
 }
+
+/// How long a stopping run waits for its tasks and blocking jobs.
+const RUNTIME_SHUTDOWN: std::time::Duration = std::time::Duration::from_secs(10);
 
 fn runtime() -> Result<tokio::runtime::Runtime, ExitError> {
     tokio::runtime::Builder::new_multi_thread()
@@ -379,6 +413,139 @@ fn passwd(data_dir: &Path, generate: bool) -> Result<(), ExitError> {
         eprintln!("The admin password was changed.");
     }
     Ok(())
+}
+
+fn backup(data_dir: &Path, output: &Path) -> Result<(), ExitError> {
+    use std::os::unix::fs::OpenOptionsExt;
+    crate::instance::require_marker(data_dir)?;
+    let _lock = crate::instance::lock_data_dir(data_dir)?;
+    // core.db alone: a backup leaves metrics.db out.
+    crate::db::schema::check_core(data_dir)?;
+    let snap = crate::recovery::backup::snapshot(&crate::recovery::backup::Origin {
+        data_dir: data_dir.to_path_buf(),
+        store_root: data_dir.to_path_buf(),
+        core: None,
+    })
+    .map_err(|e| ExitError::failed(format!("cannot take the backup: {e:#}")))?;
+    let f = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(output)
+        .map_err(|e| ExitError::failed(format!("cannot create {}: {e}", output.display())))?;
+    let written = (|| -> anyhow::Result<u64> {
+        let mut w = std::io::BufWriter::with_capacity(256 * 1024, f);
+        let n = snap.write(&mut w)?;
+        let f = w.into_inner().map_err(std::io::IntoInnerError::into_error)?;
+        f.sync_all()?;
+        // The file's name too, before success is reported.
+        let parent = output
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        crate::util::fsync_dir(parent)?;
+        Ok(n)
+    })();
+    match written {
+        Ok(n) => {
+            println!(
+                "Wrote {} ({} MiB): instance {}, {} files. It holds core's keys and secrets.key: keep it as private as the data directory.",
+                output.display(),
+                n >> 20,
+                snap.manifest.instance_id,
+                snap.manifest.entries
+            );
+            Ok(())
+        }
+        Err(e) => {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "best-effort removal of a partial file"
+            )]
+            let _ = std::fs::remove_file(output);
+            Err(ExitError::failed(format!(
+                "cannot write {}: {e:#}",
+                output.display()
+            )))
+        }
+    }
+}
+
+fn recover(data_dir: &Path, archive: &Path, modules: &crate::modules::Catalogues) -> Result<(), ExitError> {
+    crate::instance::require_marker(data_dir)?;
+    let _lock = crate::instance::lock_data_dir(data_dir)?;
+    let fail = |e: anyhow::Error| ExitError::failed(format!("{e:#}"));
+    let mut st = crate::recovery::read_state(data_dir).map_err(fail)?;
+    if let Some(op) = st.current.as_ref().filter(|o| !o.phase.is_final()) {
+        return Err(ExitError::failed(format!(
+            "recovery {} is under way ({:?}); start core to let it finish",
+            op.id, op.phase
+        )));
+    }
+    let size = std::fs::metadata(archive)
+        .map_err(|e| ExitError::failed(format!("cannot read {}: {e}", archive.display())))?
+        .len();
+    // Recorded once its validation ends: a recover that stops midway leaves only its candidate,
+    // which the next start removes, and nothing for that start to resume.
+    let mut op = crate::recovery::Operation::new(crate::recovery::new_id(), "cli", size);
+    let out = crate::recovery::candidate_dir(data_dir, &op.id);
+    let margins = (crate::recovery::DISK_MARGIN_FLOOR, crate::recovery::DISK_MARGIN);
+    let mut room = |more: u64| -> Result<(), crate::recovery::archive::Refusal> {
+        let m = crate::recovery::margin_for(more, margins);
+        if crate::recovery::has_room(data_dir, more, m) {
+            Ok(())
+        } else {
+            Err(crate::recovery::archive::Refusal::Disk(m >> 20))
+        }
+    };
+    let r = crate::recovery::candidate::validate(archive, &out, &Default::default(), modules, &mut room);
+    let accepted = match r {
+        Ok(m) => {
+            op.backup = Some(crate::recovery::BackupInfo {
+                created_at: m.created_at,
+                core_version: m.core_version,
+                instance_id: m.instance_id,
+                fingerprint: m.fingerprint,
+                files: m.entries,
+                bytes: m.bytes,
+            });
+            op.accepted_at = Some(crate::util::now_ts());
+            op.phase = crate::recovery::Phase::Accepted;
+            true
+        }
+        Err(e) => {
+            op.error = Some(e.to_string());
+            op.phase = crate::recovery::Phase::Rejected;
+            op.finished_at = Some(crate::util::now_ts());
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "best-effort removal of a refused candidate"
+            )]
+            let _ = crate::recovery::remove_any(&out);
+            false
+        }
+    };
+    op.updated_at = crate::util::now_ts();
+    st.settle();
+    st.current = Some(op.clone());
+    st.settle();
+    crate::recovery::write_state(data_dir, &st).map_err(fail)?;
+    // `recovery/` may come from an earlier, interrupted run that never synced its entry here.
+    crate::util::fsync_dir(data_dir).map_err(fail)?;
+    if accepted {
+        println!(
+            "Accepted the backup of instance {} taken {}. The next start of core installs it \
+             (systemctl restart picket-core, or picket-core run) and keeps the state it replaces for 7 days.",
+            op.backup.as_ref().map_or("?", |b| b.instance_id.as_str()),
+            op.backup.as_ref().map_or("?", |b| b.created_at.as_str()),
+        );
+        Ok(())
+    } else {
+        Err(ExitError::failed(format!(
+            "the backup was refused; nothing changed: {}",
+            op.error.unwrap_or_default()
+        )))
+    }
 }
 
 fn edges_add(

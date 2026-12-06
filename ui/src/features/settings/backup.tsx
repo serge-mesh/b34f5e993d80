@@ -1,570 +1,381 @@
-// Settings → Backup and restore (journey 6; terminology §5.5): "Export configuration" and
-// "Restore configuration (replaces the current one)". An export is not an instance backup (#143),
-// and the page says what it leaves out. A restore is destructive: the page says what it replaces,
-// removes and keeps before anything is sent, asks for a fresh export of the current configuration
-// first, and keeps the outcome on the page.
+// Settings → Backup and recovery (decision record 0240): "Back up this instance" downloads a
+// backup of the whole instance; "Recover from a backup" replaces the instance with one. A
+// recovery is destructive and restarts core: the page says what it replaces and what stays,
+// asks before it sends anything, and follows the operation through core's restart (the
+// operation is core's, in `GET instance/recovery`, whether or not this page stays).
 import * as React from "react";
-import { Link } from "@tanstack/react-router";
-import { useMutation, useQueryClient } from "@tanstack/react-query";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { ApiError } from "@/api/errors";
-import { restoreSent, resync, resyncForRestore, useUiEvent } from "@/api/events";
-import { download } from "@/api/http";
-import { answerLost, useEdges, useEntities, usePendingEdges, useSecrets, useSettings } from "@/api/queries";
-import type { RestoreResult } from "@/api/types";
-import { ImpactNote } from "@/components/patterns/impact";
+import { download, request } from "@/api/http";
+import { useConnection } from "@/api/events";
+import { qk } from "@/api/queries";
+import type { RecoveryOperation, RecoveryView } from "@/api/types";
 import { Panel } from "@/components/patterns/page";
+import { ErrorState } from "@/components/patterns/states";
 import { SafeText } from "@/components/patterns/text";
 import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from "@/components/ui/alert-dialog";
 import { Button } from "@/components/ui/button";
-import { Checkbox } from "@/components/ui/checkbox";
-import { formatBytes, formatTime, parseDuration } from "@/lib/format";
-import { withoutBom } from "@/lib/import-file";
-import { deepEqual } from "@/lib/merge";
+import { formatBytes, formatTime } from "@/lib/format";
 import { escapeControl } from "@/lib/text";
-import { entryKind } from "@/features/networks/model";
-import { HEAD_SCAN_BUDGET, MAX_EXPORT_BYTES, PREVIEW_MAX_BYTES, exportRefusal, normalZones, readRestorePreview, scanExportRoot, type ExportScan, type RestorePreview } from "./export-file";
-import { SETTING, defaultOf } from "./model";
-import { RestoreFailure, sendRestore } from "./restore-upload";
 
-/** The export download of this page (one at a time): kept while the page moves between tabs, so its progress and Cancel stay reachable. */
-interface ExportJob {
-  phase: "idle" | "writing" | "downloading";
+/** The backup download of this page (one at a time): kept while the page moves between tabs, so its progress and Cancel stay reachable. */
+interface BackupJob {
+  downloading: boolean;
   received: number;
-  total: number | null;
   error: unknown;
   cancelled: boolean;
-  /** When this page last finished an export: what the restore asks for first. */
   doneAt: number | null;
   cancel: (() => void) | null;
 }
 
-let exportJob: ExportJob = { phase: "idle", received: 0, total: null, error: null, cancelled: false, doneAt: null, cancel: null };
-const exportListeners = new Set<() => void>();
+const IDLE: BackupJob = { downloading: false, received: 0, error: null, cancelled: false, doneAt: null, cancel: null };
+let backupJob: BackupJob = IDLE;
+const backupListeners = new Set<() => void>();
 
-function setExportJob(patch: Partial<ExportJob>) {
-  exportJob = { ...exportJob, ...patch };
-  for (const l of [...exportListeners]) l();
+function setBackupJob(patch: Partial<BackupJob>) {
+  backupJob = { ...backupJob, ...patch };
+  for (const l of backupListeners) l();
 }
 
-function useExportJob(): ExportJob {
+function useBackupJob(): BackupJob {
   return React.useSyncExternalStore(
     (cb) => {
-      exportListeners.add(cb);
-      return () => void exportListeners.delete(cb);
+      backupListeners.add(cb);
+      return () => {
+        backupListeners.delete(cb);
+      };
     },
-    () => exportJob,
+    () => backupJob,
   );
 }
 
-/** For tests: a page that never exported. */
-export function resetExportJob() {
-  exportJob = { phase: "idle", received: 0, total: null, error: null, cancelled: false, doneAt: null, cancel: null };
+/** For tests: a page that never downloaded a backup. */
+export function resetBackupJob() {
+  backupJob = IDLE;
 }
 
 /**
- * Downloads the export: core writes it from one snapshot (`writing`), then it arrives
- * (`downloading`, against core's Content-Length). Cancel stops the request or the body, which
- * closes the connection: core frees its one export slot when the stream ends.
+ * Downloads a backup. Core writes it as it sends it (its size isn't known ahead), from a
+ * snapshot it takes first. Cancel stops the body, which closes the connection: core frees its one
+ * backup slot and the snapshot then.
  */
-async function startExport() {
-  if (exportJob.phase !== "idle") return;
+async function startBackup() {
+  if (backupJob.downloading) return;
   const ctrl = new AbortController();
-  setExportJob({ phase: "writing", received: 0, total: null, error: null, cancelled: false, cancel: () => ctrl.abort() });
+  setBackupJob({ downloading: true, received: 0, error: null, cancelled: false, cancel: () => ctrl.abort() });
   try {
-    await download("/config/export", undefined, `picket-config-${new Date().toISOString().slice(0, 10)}.json`, {
+    await download("/instance/backup", undefined, `picket-backup-${new Date().toISOString().slice(0, 10)}.tar.zst`, {
       signal: ctrl.signal,
-      onProgress: (received, total) => setExportJob({ phase: "downloading", received, total }),
+      onProgress: (received) => setBackupJob({ received }),
     });
-    setExportJob({ doneAt: Date.now() });
+    setBackupJob({ doneAt: Date.now() });
   } catch (e) {
-    if (ctrl.signal.aborted) setExportJob({ cancelled: true });
-    else setExportJob({ error: e });
+    if (ctrl.signal.aborted) setBackupJob({ cancelled: true });
+    else setBackupJob({ error: e });
   } finally {
-    setExportJob({ phase: "idle", cancel: null });
+    setBackupJob({ downloading: false, cancel: null });
   }
 }
 
-function exportProgress(j: ExportJob): string {
-  if (j.total === null || j.total === 0) return `${formatBytes(j.received)} so far`;
-  return `${formatBytes(j.received)} of ${formatBytes(j.total)} (${Math.floor((j.received / j.total) * 100)} %)`;
+/** What a refused request says, in words. */
+function refusal(e: unknown): string {
+  if (e instanceof ApiError) return e.message;
+  return e instanceof Error ? e.message : String(e);
 }
 
-/**
- * What a screen reader is told while the export arrives: the quarter reached, so it speaks a few
- * times and not with every megabyte. Without a size to measure against, only that it is arriving.
- */
-function exportAnnouncement(j: ExportJob): string {
-  if (j.phase === "writing") return "Core is writing the export.";
-  if (j.phase !== "downloading") return "";
-  if (j.total === null || j.total === 0) return "The export is downloading.";
-  const quarter = Math.min(3, Math.floor((j.received / j.total) * 4)) * 25;
-  return quarter === 0 ? "The export is downloading." : `${quarter} % of the export has arrived.`;
-}
-
-function ExportPanel() {
-  const job = useExportJob();
-  const busy = job.phase !== "idle";
+function BackupPanel() {
+  const job = useBackupJob();
   return (
     <Panel
-      title="Export configuration"
-      description="One JSON file with the configuration: profiles, devices' client entries, listeners, upstreams, feeds with the files of manual feeds, bundles, providers and settings, and with it the alerts and their evidence, the feed check history and the change history."
+      title="Back up this instance"
+      description="One file with everything needed to recover this instance, as it is now: the configuration with its secrets, the feeds with their stored entries, the bundles and their versions, lookups and verdicts, alerts with their evidence, the change history, this server's identity and the LAN CA."
     >
       <div className="space-y-3">
         <div className="rounded-md border bg-muted/40 p-3 text-body">
-          <p className="font-medium">An export is not a full backup. It does not contain:</p>
+          <p className="font-medium">A backup doesn't contain:</p>
           <ul className="mt-1 list-disc space-y-0.5 pl-5">
-            <li>the values of secrets (only their names)</li>
-            <li>this server's identity and the LAN CA with its keys</li>
-            <li>the administrator password</li>
-            <li>the query log, charts and other recorded data</li>
+            <li>the query log and the charts (a recovered instance starts them anew)</li>
+            <li>the browser lists (rebuilt when core starts)</li>
           </ul>
-          <p className="mt-1 text-small text-muted-foreground">A new server restored from an export is a different server to its edges and devices: edges must be added again, and devices must trust a new LAN CA.</p>
+          <p className="mt-2 font-medium text-attention-foreground">
+            The file holds this server's private keys, the LAN CA's key and the key that opens the stored secrets. Keep it as private as the server itself, and
+            encrypt it where you store it.
+          </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
-          <Button type="button" variant="outline" disabled={busy} onClick={() => void startExport()}>
-            {job.phase === "writing" ? "Core is writing the export…" : job.phase === "downloading" ? "Downloading the export…" : "Export configuration"}
+          <Button type="button" variant="outline" disabled={job.downloading} onClick={() => void startBackup()}>
+            {job.downloading ? "Downloading the backup…" : "Download a backup"}
           </Button>
-          {busy && (
+          {job.downloading && (
             <Button type="button" variant="ghost" onClick={() => job.cancel?.()}>
-              Cancel the export
+              Cancel the backup
             </Button>
           )}
-          {/* The figure changes with every megabyte: it is for the eye. What is announced is below. */}
-          {job.phase === "downloading" && (
-            <span className="text-small tabular-nums text-muted-foreground" aria-hidden data-slot="export-progress">
-              {exportProgress(job)}
+          {job.downloading && (
+            <span className="text-small tabular-nums text-muted-foreground" aria-hidden data-slot="backup-progress">
+              {formatBytes(job.received)} so far
             </span>
           )}
-          <span role="status" className="sr-only" data-slot="export-announcement">
-            {exportAnnouncement(job)}
-          </span>
+          <output className="sr-only">{job.downloading ? "The backup is downloading." : ""}</output>
         </div>
-        <p className="text-small text-muted-foreground">At most 1 GiB. The page holds the whole file in memory until the browser saves it, so a very large export is best made on a desktop browser.</p>
-        {!busy && job.doneAt !== null && job.error === null && (
-          <p role="status" className="text-body text-ok-foreground" data-slot="export-done">
-            Exported at {formatTime(job.doneAt)}. The file is in this browser's downloads.
-          </p>
+        <p className="text-small text-muted-foreground">
+          Core keeps serving while it writes the backup. The page holds the file until the browser saves it; for a very large instance, use{" "}
+          <code>picket-core backup</code> on the server instead.
+        </p>
+        {!job.downloading && job.doneAt !== null && job.error === null && !job.cancelled && (
+          <output className="block text-body text-ok-foreground" data-slot="backup-done">
+            Backed up at {formatTime(job.doneAt)}. The file is in this browser's downloads.
+          </output>
         )}
-        {!busy && job.cancelled && (
-          <p role="status" className="text-body text-muted-foreground">
-            The export was cancelled. No file was saved.
-          </p>
+        {!job.downloading && job.cancelled && (
+          <output className="block text-body text-muted-foreground">The backup was cancelled. No file was saved.</output>
         )}
         {job.error !== null && (
-          <div role="alert" data-slot="export-error" className="rounded-md border border-critical/40 bg-critical-surface p-3 text-body">
-            <p className="font-medium text-critical-foreground">The configuration was not exported</p>
-            <p className="mt-0.5 break-words">
-              <SafeText>{exportRefusal(job.error, "export")}</SafeText>
-            </p>
-          </div>
+          <p role="alert" className="text-body text-attention-foreground" data-slot="backup-error">
+            <SafeText>{`The backup failed: ${refusal(job.error)}`}</SafeText>
+          </p>
         )}
       </div>
     </Panel>
   );
 }
 
-/** Core's refusals of a restore: nothing was changed (400 a bad request, 408 the upload stalled, 409 busy, 413 too large, 422 a bad document, 507 no room). */
-const RESTORE_REFUSED = new Set([400, 401, 403, 408, 409, 413, 422, 429, 507]);
+/** The phases an operation passes through while core serves (the others last only while it is down). */
+/** The phases an operation ends in: any other is under way (`starting` too, until confirmed). */
+const ENDED: ReadonlySet<string> = new Set(["rejected", "completed", "failed"]);
+const underWayPhase = (phase: string) => !ENDED.has(phase);
 
-/** The access settings whose restored value decides whether this browser still reaches Picket. */
-const ACCESS_KEYS = ["web.port", "web.tls", "web.cert_file", "web.key_file", "web.names", "web.addresses", "web.allow_networks"];
-/** The sign-in limits: a shorter one in the file can end this browser's sign-in. */
-const SESSION_KEYS = ["web.session_lifetime", "web.session_idle"];
-
-/** The addresses the named networks hold, as a set (MAC addresses do not apply to the web port). */
-function addressesOf(refs: unknown, networks: readonly { id?: string | null; entries: string[] }[]): string[] {
-  if (!Array.isArray(refs)) return [];
-  const entries = refs.flatMap((r: { network?: unknown }) => networks.find((n) => n.id === r.network)?.entries ?? []);
-  return [...new Set(entries.filter((e) => entryKind(e) !== "mac").map((e) => e.trim().toLowerCase()))].sort((a, b) => a.localeCompare(b));
-}
-
-const list = (names: string[], max = 6) => `${names.slice(0, max).map(escapeControl).join(", ")}${names.length > max ? ` and ${names.length - max} more` : ""}`;
-
-function settingAt(settings: unknown, key: string): unknown {
-  let cur = settings;
-  for (const k of key.split(".")) {
-    cur = cur !== null && typeof cur === "object" && Object.hasOwn(cur, k) ? (cur as Record<string, unknown>)[k] : undefined;
+/** What an operation's phase means, in words. */
+export function phaseText(op: RecoveryOperation, restarting: boolean): string {
+  switch (op.phase) {
+    case "validating":
+      return "Core is checking the backup. Nothing has changed yet.";
+    case "accepted":
+      return restarting
+        ? "The backup was accepted. Core is restarting to install it: this page loses its connection, then asks you to sign in again."
+        : "The backup was accepted. Core restarts in a moment to install it.";
+    case "rejected":
+      return "The backup was refused. Nothing changed.";
+    case "completed":
+      return "This instance was recovered from the backup.";
+    case "failed":
+      // Installed, then rolled back: what it installed went to recovery/failed/. Not installed:
+      // the instance stays (or went back to) what it was.
+      return op.installed_at
+        ? "The recovered instance didn't start, so core went back to the state it had before. What it installed stays on the server (recovery/failed/) for at least 7 days; a start after that tries to remove it."
+        : "Core couldn't install the backup, so this instance is as it was.";
+    default:
+      return "Core is installing the backup.";
   }
-  return cur === undefined ? defaultOf(key) : cur;
 }
+
+/** Whether `v` shows an operation under way, or not yet the end of the one this page sent. */
+/** How long the page follows core's operations after a send whose answer was lost. */
+const LOST_FOLLOW_MS = 30_000;
 
 /**
- * What a restore of the chosen file does to what core has now, as far as the page can tell by
- * comparing the two. Each list that could not be read is said to be unknown, never empty.
+ * Whether `v` (read at `readAt`) shows an operation under way, or not yet the end of the one this
+ * page sent, or a send whose answer was lost (at `lostAt`) is recent or not followed by a read
+ * yet: core may have taken it.
  */
-function useRestoreImpact(preview: RestorePreview | null | undefined) {
-  const secrets = useSecrets();
-  const edges = useEdges();
-  const pending = usePendingEdges();
-  const settings = useSettings();
-  const networks = useEntities("networks");
-  const lines: React.ReactNode[] = [];
-  const unknown: string[] = [];
-  let zones: { file: string[]; now: string[] } | null = null;
-  if (preview) {
-    if (secrets.data) {
-      const named = preview.secrets.map((s) => s.name);
-      // Only core's own store is replaced by a restore; other sources keep what they hold.
-      const gone = secrets.data.filter((s) => s.source === "local" && !named.includes(s.name)).map((s) => s.name);
-      // A value written into the file is stored (an export never writes one: it was added by hand).
-      const carried = preview.secrets.filter((s) => s.hasValue).map((s) => s.name);
-      // Named without a value: keeps the stored value, and has none when nothing is stored.
-      const fresh = preview.secrets.filter((s) => !s.hasValue && !secrets.data.some((x) => x.name === s.name && x.has_value)).map((s) => s.name);
-      if (carried.length > 0) lines.push(<><strong>{carried.length === 1 ? "1 secret takes the value written in the file" : `${carried.length} secrets take the values written in the file`}</strong>, over the stored value where there is one: {list(carried)}. An export never contains values; these were added to the file, which holds them in clear.</>);
-      if (gone.length > 0) lines.push(<><strong>{gone.length === 1 ? "1 stored secret is deleted" : `${gone.length} stored secrets are deleted`}</strong> with {gone.length === 1 ? "its value" : "their values"}, because the file does not name {gone.length === 1 ? "it" : "them"}: {list(gone)}.</>);
-      if (fresh.length > 0) lines.push(<>{fresh.length === 1 ? "1 secret the file names has" : `${fresh.length} secrets the file names have`} no value here: {list(fresh)}. What uses {fresh.length === 1 ? "it" : "them"} cannot sign in to its service until you set the value under Secrets.</>);
-      if (gone.length === 0 && fresh.length === 0 && carried.length === 0) lines.push("Every stored secret is named in the file and keeps its value.");
-    } else unknown.push("which stored secrets the file leaves out");
-    if (edges.data) {
-      const gone = edges.data.filter((e) => !preview.edges.some((x) => x.id === e.id)).map((e) => e.name || e.id || "");
-      if (gone.length > 0) lines.push(<><strong>{gone.length === 1 ? "1 edge is removed" : `${gone.length} edges are removed`}</strong> because the file does not contain {gone.length === 1 ? "it" : "them"}: {list(gone)}. Core then refuses {gone.length === 1 ? "its" : "their"} connections; {gone.length === 1 ? "it keeps" : "they keep"} filtering with the configuration last applied until added again. {gone.length === 1 ? "Its" : "Their"} temporary allows and the requests waiting for {gone.length === 1 ? "it" : "them"} go too.</>);
-      else lines.push("Every edge of this server is in the file.");
-    } else unknown.push("which edges the file leaves out");
-    if (pending.data && pending.data.length > 0) lines.push(`${pending.data.length === 1 ? "1 edge key waiting for approval is" : `${pending.data.length} edge keys waiting for approval are`} dropped. An edge that still tries to connect shows up again.`);
-    if (settings.data) {
-      const inFile = (k: string) => (Object.hasOwn(preview.settings, k) ? preview.settings[k] : undefined) ?? defaultOf(k);
-      // The same names may hold other addresses in the file: the built-in ones never differ.
-      const fileNetworks = [...preview.networks, ...(networks.data ?? []).filter((n) => n.system)];
-      const sameAddresses = (k: string) => k !== "web.allow_networks" || !networks.data || deepEqual(addressesOf(inFile(k), fileNetworks), addressesOf(settingAt(settings.data.settings, k), networks.data));
-      if (!networks.data && !networks.isPending) unknown.push("whether the networks that may open this page hold the same addresses in the file");
-      const differ = ACCESS_KEYS.filter((k) => !deepEqual(inFile(k), settingAt(settings.data.settings, k)) || !sameAddresses(k));
-      const shorter = SESSION_KEYS.filter((k) => {
-        const fileVal = inFile(k);
-        const nowVal = settingAt(settings.data.settings, k);
-        const file = typeof fileVal === "string" ? parseDuration(fileVal) : null;
-        const now = typeof nowVal === "string" ? parseDuration(nowVal) : null;
-        return file !== null && now !== null && file < now;
-      });
-      if (shorter.length > 0) lines.push(<><strong>This browser may be signed out.</strong> The file's sign-in limits are shorter than the current ones ({shorter.map((k) => SETTING[k]?.label ?? k).join(", ")}), and they apply to sign-ins that are already open.</>);
-      if (differ.length > 0)
-        lines.push(
-          <>
-            <strong>This browser may lose access.</strong> The file's access settings differ from the current ones ({differ.map((k) => SETTING[k]?.label ?? k).join(", ")}). After the restore, Picket is reached the way the file says, in part only after picket-core restarts.
-          </>,
-        );
-      const rawZones = Object.hasOwn(preview.settings, "lanca.zones") ? preview.settings["lanca.zones"] : defaultOf("lanca.zones");
-      const fileZones = Array.isArray(rawZones) && rawZones.every((z): z is string => typeof z === "string") ? rawZones : null;
-      // Compared as core compares them (lanca::same_zones): a file core would take is not refused here.
-      if (fileZones && !deepEqual(normalZones(fileZones), normalZones(settings.data.lanca.zones))) zones = { file: fileZones, now: settings.data.lanca.zones };
-    } else unknown.push("whether the file's access settings and LAN CA zones match this server's");
-  }
-  return { lines, unknown, zones, loading: !!preview && (secrets.isPending || edges.isPending || pending.isPending || settings.isPending || networks.isPending) };
+function following(v: RecoveryView | undefined, readAt: number, sentId: string | null, lostAt: number | null): boolean {
+  const current = v?.current ?? null;
+  if (current !== null && underWayPhase(current.phase)) return true;
+  if (lostAt !== null && (readAt <= lostAt || Date.now() - lostAt < LOST_FOLLOW_MS)) return true;
+  if (sentId === null) return false;
+  const ops = [...(current ? [current] : []), ...(v?.recent ?? [])];
+  return !ops.some((o) => o.id === sentId && !underWayPhase(o.phase));
 }
 
-type RestoreOutcome =
-  | { state: "restored"; result: RestoreResult; at: number }
-  | { state: "refused"; error: unknown; at: number }
-  /** The request ended before the whole file had been sent: core cannot have started. */
-  | { state: "not-sent"; error: unknown; at: number }
-  /** The whole file was sent and no answer of core's came. `seen`: core has reported a restore since the file went. */
-  | { state: "unknown"; error: unknown; at: number; seen: boolean };
+/** A read that failed on its way (core restarting): worth asking again; a refusal isn't. */
+const transient = (e: unknown) => e instanceof ApiError && (e.status === 0 || e.status >= 500);
 
-function RestorePanel({ draftDirty }: { draftDirty: boolean }) {
+/**
+ * Core's recovery operations. While one runs, or until the one this page sent (`sentId`) ends,
+ * they are read every second: nothing else says when it moves on, and through core's restart a
+ * read fails, so a failure on its way is asked again until core answers.
+ */
+function useRecovery(sentId: string | null, lostAt: number | null) {
   const qc = useQueryClient();
-  const job = useExportJob();
-  const input = React.useRef<HTMLInputElement>(null);
+  return useQuery({
+    queryKey: qk.recovery,
+    queryFn: ({ signal }) => request<RecoveryView>("GET", "/instance/recovery", { signal }),
+    refetchInterval: (q) => (following(q.state.data, q.state.dataUpdatedAt, sentId, lostAt) ? 1000 : false),
+    retry: (n, e) => {
+      const q = qc.getQueryState<RecoveryView>(qk.recovery);
+      return following(q?.data, q?.dataUpdatedAt ?? 0, sentId, lostAt) ? transient(e) : n < 1;
+    },
+    retryDelay: 2000,
+  });
+}
+
+/** A send that failed on its way (no answer, or a gateway's): core may have taken the file. */
+const lostAnswer = (e: unknown) => e instanceof ApiError && (e.status === 0 || (e.status >= 500 && e.status !== 507));
+
+/** The colour of an operation's phase: done, refused or failed, or under way. */
+function phaseTone(phase: RecoveryOperation["phase"]): string {
+  if (phase === "completed") return "text-ok-foreground";
+  if (phase === "rejected" || phase === "failed") return "text-attention-foreground";
+  return "text-foreground";
+}
+
+function OperationLine({ op, restarting }: Readonly<{ op: RecoveryOperation; restarting: boolean }>) {
+  const tone = phaseTone(op.phase);
+  return (
+    <li className="space-y-0.5" data-slot="recovery-operation" data-phase={op.phase}>
+      <p className={tone}>{phaseText(op, restarting)}</p>
+      <p className="text-small text-muted-foreground">
+        Received {formatTime(op.received_at)} ({formatBytes(op.archive_bytes)}
+        {op.source === "cli" ? ", from picket-core recover" : ""})
+        {op.backup ? ` · a backup of ${escapeControl(op.backup.instance_id)} taken ${formatTime(op.backup.created_at)} by core ${escapeControl(op.backup.core_version)}` : ""}
+        {op.finished_at ? ` · ended ${formatTime(op.finished_at)}` : ""}
+      </p>
+      {op.error && (
+        <p className="break-words text-small">
+          <SafeText>{op.error}</SafeText>
+        </p>
+      )}
+      {op.phase === "completed" && op.previous_kept_until && (
+        <p className="text-small text-muted-foreground">
+          The state it replaced is kept on the server until at least {formatTime(op.previous_kept_until)} (a start after that tries to remove it), unless
+          another recovery replaces it first.
+        </p>
+      )}
+    </li>
+  );
+}
+
+function RecoverPanel({ draftDirty }: Readonly<{ draftDirty: boolean }>) {
+  const qc = useQueryClient();
+  const connection = useConnection();
   const [file, setFile] = React.useState<File | null>(null);
-  const [read, setRead] = React.useState<{ file: File; head: ExportScan; preview: RestorePreview | null } | null>(null);
-  const [withoutExport, setWithoutExport] = React.useState(false);
   const [confirming, setConfirming] = React.useState(false);
-  const [outcome, setOutcome] = React.useState<RestoreOutcome | null>(null);
-  // Core's `restore` events since this page's restore was sent: one that came before the request
-  // failed is this restore's as much as one that comes after.
-  const restoreEvents = React.useRef(0);
-  // The outcome takes the focus when it arrives: the button that started the restore is disabled
-  // or gone by then, and the outcome is what to read next.
-  const outcomeRef = React.useRef<HTMLLIElement>(null);
-  const outcomeAt = outcome?.at;
-  React.useEffect(() => {
-    if (outcomeAt !== undefined) outcomeRef.current?.focus();
-  }, [outcomeAt]);
-  // The file's top level (read incrementally, never the whole file) and, when it is small enough
-  // to parse here, the parts compared with the current configuration.
-  React.useEffect(() => {
-    if (!file) return;
-    let live = true;
-    void scanExportRoot(file)
-      .catch((): ExportScan => ({ kind: "unknown" }))
-      .then(async (head) => ({ file, head, preview: head.kind === "export" || head.kind === "unknown" ? await readRestorePreview(file) : null }))
-      .then((r) => live && setRead(r));
-    return () => {
-      live = false;
-    };
-  }, [file]);
-  const scanned = file && read?.file === file ? read : null;
-  const head = scanned?.head ?? null;
-  const impact = useRestoreImpact(scanned?.preview);
-  const tooLarge = !!file && file.size > MAX_EXPORT_BYTES;
-  const notAnExport = head?.kind === "feed-export" || head?.kind === "not-object" || head?.kind === "no-format";
-  const exportedHere = job.doneAt !== null;
-  const restore = useMutation({
-    // The file goes as it is, read once when sent, without a BOM (core reads the body as JSON).
-    mutationFn: async (f: File) => {
-      let body: Blob;
-      try {
-        body = await withoutBom(f);
-      } catch {
-        throw new RestoreFailure(new ApiError(0, "unreadable", "The browser could not read the file: it may have been changed, moved or deleted since it was chosen. Choose it again."), false);
-      }
-      return sendRestore(body);
-    },
-    onMutate: () => {
-      setOutcome(null);
-      restoreEvents.current = 0;
-      // Where the event socket stands as the restore goes (its answer's resyncForRestore).
-      return restoreSent();
-    },
-    onSuccess: (r, _f, sent) => {
-      setOutcome({ state: "restored", result: r, at: Date.now() });
-      // Core now has only the file's data: everything cached is read again. Core's `restore` event
-      // does the same in every tab, but this tab's socket may be down, so it re-reads on the
-      // answer too, once for both: the answer carries the restore's generation, as its event does.
-      resyncForRestore(qc, r.generation, sent);
-    },
+  const [sentId, setSentId] = React.useState<string | null>(null);
+  const [lostAt, setLostAt] = React.useState<number | null>(null);
+  const input = React.useRef<HTMLInputElement>(null);
+  const status = useRecovery(sentId, lostAt);
+  const data = status.data;
+  const current = data?.current ?? null;
+  const recover = useMutation({
+    mutationFn: (f: File) =>
+      request<RecoveryOperation>("POST", "/instance/recovery", {
+        body: f,
+        headers: { "Content-Type": "application/octet-stream" },
+      }),
+    onMutate: () => setLostAt(null),
     onError: (e) => {
-      const failure = e instanceof RestoreFailure ? e : null;
-      const error = failure?.error ?? e;
-      // Core's refusals, and its own 503 (not a proxy's): the restore did not start.
-      if (error instanceof ApiError && (RESTORE_REFUSED.has(error.status) || (error.status === 503 && !answerLost(error)))) {
-        setOutcome({ state: "refused", error, at: Date.now() });
+      if (!lostAnswer(e)) return;
+      // Core may have taken it: follow its operations until that is known.
+      setLostAt(Date.now());
+      void qc.invalidateQueries({ queryKey: qk.recovery });
+    },
+    onSuccess: (op: RecoveryOperation | null | undefined) => {
+      // No operation in the answer (none, or a body without one): as good as lost, so follow
+      // core's operations.
+      if (!op || typeof op.id !== "string") {
+        setLostAt(Date.now());
+        void qc.invalidateQueries({ queryKey: qk.recovery });
         return;
       }
-      // No answer of core's. Core starts a restore only once it has the whole document, so a
-      // request that ended before the last byte was sent changed nothing. The browser reports
-      // what was sent a moment after it was, so a restore core has reported since the file went
-      // (below, and in the listener) still overrules this.
-      if (failure && !failure.bodySent && restoreEvents.current === 0) {
-        setOutcome({ state: "not-sent", error, at: Date.now() });
-        return;
-      }
-      // The whole file was sent, and the answer was lost or was not core's: the restore may have
-      // run. Everything is read again as after a restore, and core's `restore` event settles it:
-      // one that came while the request was still out counts as much as one that comes later.
-      resync(qc, true);
-      setOutcome({ state: "unknown", error, at: Date.now(), seen: restoreEvents.current > 0 });
+      setSentId(op.id);
+      setFile(null);
+      if (input.current) input.current.value = "";
+      void qc.invalidateQueries({ queryKey: qk.recovery });
     },
   });
-  useUiEvent((ev) => {
-    // Core's own event (not this page's re-read, which listeners hear as `resync`).
-    if (ev.type !== "restore") return;
-    restoreEvents.current += 1;
-    // Core's word settles what the page could not know, and overrules what it concluded from
-    // the upload's progress (a "not sent whole" whose last bytes had left after all).
-    setOutcome((o) => (o?.state === "unknown" || o?.state === "not-sent" ? { state: "unknown", error: o.error, at: o.at, seen: true } : o));
-  });
-  const canRestore = !!file && !!head && !tooLarge && !notAnExport && !impact.zones && !impact.loading && (exportedHere || withoutExport) && !restore.isPending;
-  const issues = outcome?.state === "refused" && outcome.error instanceof ApiError ? outcome.error.issues : [];
+  // Nothing is offered while core's operations are unknown (not read, the last read failed, or
+  // not read since a send whose answer was lost): one may be under way.
+  const unresolved = lostAt !== null && status.dataUpdatedAt <= lostAt;
+  const underWay = data === undefined || status.isError || unresolved || (current !== null && underWayPhase(current.phase));
+  // The restart: core asked for it, or the connection went once the backup was accepted.
+  const restarting = !!data?.restarting || (current?.phase === "accepted" && connection !== "open");
   return (
     <Panel
-      title="Restore configuration (replaces the current one)"
-      description="Everything in the current configuration is replaced by the file's. Nothing is merged, and a file with one broken reference is refused whole, before anything changes."
+      title="Recover from a backup"
+      description="Replaces this whole instance with the one in a backup file, then restarts core."
     >
-      <ol className="space-y-5">
-        <li className="space-y-2">
-          <h3 className="text-body font-semibold">1. Choose the export file</h3>
+      <div className="space-y-3">
+        <div className="rounded-md border bg-muted/40 p-3 text-body">
+          <p className="font-medium">What a recovery does:</p>
+          <ul className="mt-1 list-disc space-y-0.5 pl-5">
+            <li>Core checks the whole file first; a file it refuses changes nothing.</li>
+            <li>
+              Everything the backup holds replaces what this instance has now, including this server's identity and the LAN CA. The query log and the charts
+              start empty.
+            </li>
+            <li>
+              The administrator password stays the one you use now. For each edge the backup knows with the same key, what it reported and the requests and
+              temporary allows waiting for it stay too: the edges don't go back in time with core. An edge added or paired again since the backup keeps none
+              of that.
+            </li>
+            <li>Core restarts: every open page loses its connection and asks for the password again. Pages that read the old data reload.</li>
+            <li>
+              The state it replaces is kept on the server for 7 days, or until another recovery replaces it. If the recovered instance doesn't start, core goes
+              back to it by itself.
+            </li>
+          </ul>
+          <p className="mt-2 text-small text-muted-foreground">
+            Core recovers only backups made by a release with the same database version. On the server, <code>picket-core recover</code> does the same with
+            core stopped.
+          </p>
+        </div>
+        {draftDirty && (
+          <output className="block text-body text-attention-foreground">
+            The settings form has unsaved changes. A recovery replaces the settings they were made from.
+          </output>
+        )}
+        <div className="flex flex-wrap items-center gap-2">
           <input
             ref={input}
             type="file"
-            accept=".json,application/json"
-            aria-label="Export file to restore"
-            disabled={restore.isPending}
-            className="block w-full max-w-md text-body file:mr-3 file:rounded-md file:border file:border-input file:bg-background file:px-3 file:py-1.5 file:text-body"
-            onChange={(e) => {
-              setFile(e.target.files?.[0] ?? null);
-              setOutcome(null);
-            }}
+            accept=".zst,.tar.zst,application/zstd"
+            aria-label="Backup file"
+            disabled={underWay || recover.isPending}
+            onChange={(e) => setFile(e.target.files?.[0] ?? null)}
+            className="max-w-full text-body file:mr-3 file:rounded-md file:border file:bg-background file:px-3 file:py-1"
           />
-          {file && !head && <p className="text-small text-muted-foreground">Reading the file…</p>}
-          {head?.kind === "export" && (
-            <p className="text-body" data-slot="export-head" data-testid="export-head">
-              A configuration export{head.coreVersion ? ` from picket-core ${escapeControl(head.coreVersion)}` : ""}
-              {head.exportedAt ? `, written ${formatTime(head.exportedAt)}` : ""} (format {head.format}), {formatBytes(file?.size ?? 0)}.
-            </p>
-          )}
-          {head?.kind === "feed-export" && <p role="alert" className="text-body text-critical-foreground">This is the export of one feed, not of the configuration. Import it under Feeds.</p>}
-          {head?.kind === "not-object" && <p role="alert" className="text-body text-critical-foreground">This is not a configuration export: the file is not a JSON object.</p>}
-          {head?.kind === "no-format" && <p role="alert" className="text-body text-critical-foreground">This is not a configuration export: it has no format_version at its top level.</p>}
-          {head?.kind === "unknown" && (
-            <p className="text-body text-attention-foreground" data-slot="export-head-unknown">
-              The page could not find format_version at the file's top level (not in its first {formatBytes(HEAD_SCAN_BUDGET)}, or the file is cut short). Core checks it when you restore, and refuses a file it cannot read.
-            </p>
-          )}
-          {tooLarge && <p role="alert" className="text-body text-critical-foreground">The file is larger than a configuration export can be (1 GiB).</p>}
-        </li>
-        {/* Once restored, what the restore "would do" is compared with the restored state and no
-            longer says what it did: the outcome stands alone until another file is chosen. */}
-        {file && head && !notAnExport && !tooLarge && outcome?.state !== "restored" && (
-          <li className="space-y-3">
-            <h3 className="text-body font-semibold">2. What the restore does</h3>
-            {impact.zones && (
-              <div role="alert" className="rounded-md border border-critical/40 bg-critical-surface p-3 text-body">
-                <p className="font-medium text-critical-foreground">This file cannot be restored here yet</p>
-                <p className="mt-0.5">
-                  Its LAN CA zones ({list(impact.zones.file)}) differ from this server's ({list(impact.zones.now)}), and core refuses such a file. Change the zones on the{" "}
-                  <Link to="/lan-ca" className="underline underline-offset-2">
-                    LAN CA
-                  </Link>{" "}
-                  page first, which makes a new root every device must trust again, then restore.
-                </p>
-              </div>
-            )}
-            <ImpactNote
-              title="Replaced or removed"
-              lines={[
-                "Profiles, client entries, listeners, upstreams, feeds, bundles, providers and settings are replaced by the file's. What exists now and is not in the file is gone.",
-                ...impact.lines,
-                "Alerts with their evidence, the change history and the feed check history are replaced by the file's.",
-                "The query log, the charts, the feed download history, DNSSEC audit results, lookup verdicts and blocks, edge events, safety findings and warnings (resolved ones too) and everything queued are deleted. Core downloads the feeds and builds the bundles again, and finds again what still applies.",
-                draftDirty && "Unsaved changes on the other Settings tabs are not part of the restore. They stay in the form on top of the restored settings: review them before saving.",
-              ]}
-            />
-            {scanned?.preview === null && (
-              <p className="text-body text-attention-foreground" data-slot="no-preview">
-                {file.size > PREVIEW_MAX_BYTES ? `The file is larger than ${formatBytes(PREVIEW_MAX_BYTES)}, so the page did not look inside it` : "The page could not read the file's content"}: which secrets and edges it leaves out, and whether its access settings and LAN CA zones match this server's, is not known. Stored secrets the file does not name are deleted, and edges it does not contain are removed.
-              </p>
-            )}
-            {impact.unknown.length > 0 && (
-              <p className="text-body text-attention-foreground" data-slot="impact-unknown">
-                Not known, because the current state could not be read: {impact.unknown.join("; ")}.
-              </p>
-            )}
-            <ImpactNote
-              title="Kept"
-              lines={[
-                "This server's identity, the LAN CA with its keys and the administrator password.",
-                "The stored value of every secret the file names without a value of its own.",
-                "For each edge the file contains: what it last reported, its temporary allows and the requests waiting for it.",
-              ]}
-            />
-            <div className="space-y-2 rounded-md border p-3">
-              <p className="text-body font-medium">Before you restore: export the current configuration</p>
-              <p className="text-small text-muted-foreground">It is the only way back to what is here now.</p>
-              {exportedHere ? (
-                <p className="text-body text-ok-foreground" role="status">
-                  Exported from this page at {formatTime(job.doneAt)}.
-                </p>
-              ) : (
-                <>
-                  <Button type="button" variant="outline" size="sm" disabled={job.phase !== "idle"} onClick={() => void startExport()}>
-                    {job.phase === "idle" ? "Export the current configuration" : "Exporting…"}
-                  </Button>
-                  <label className="flex items-start gap-2 text-body">
-                    <Checkbox checked={withoutExport} onCheckedChange={(c) => setWithoutExport(c === true)} className="mt-0.5" />
-                    <span>Restore without a fresh export of the current configuration</span>
-                  </label>
-                </>
-              )}
-            </div>
-            <Button type="button" variant="destructive" disabled={!canRestore} onClick={() => setConfirming(true)}>
-              {restore.isPending ? "Restoring…" : "Restore configuration…"}
-            </Button>
-            {restore.isPending && (
-              <p role="status" className="text-small text-muted-foreground">
-                The file is being sent and core is restoring. Keep this page open: it cannot be cancelled from here.
-              </p>
-            )}
-          </li>
+          <Button type="button" variant="destructive" disabled={!file || underWay || recover.isPending} onClick={() => setConfirming(true)}>
+            {recover.isPending ? "Sending the backup…" : "Recover from this backup"}
+          </Button>
+        </div>
+        {recover.isError && !lostAnswer(recover.error) && (
+          <p role="alert" className="text-body text-attention-foreground" data-slot="recovery-refused">
+            <SafeText>{`Core didn't take the backup: ${refusal(recover.error)}`}</SafeText>
+          </p>
         )}
-        {outcome && (
-          <li ref={outcomeRef} tabIndex={-1} className="space-y-2 rounded-md outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50" data-slot="restore-outcome" data-testid="restore-outcome" data-state={outcome.state}>
-            <h3 className="text-body font-semibold">{outcome.state === "restored" ? "2. Outcome" : "3. Outcome"}</h3>
-            {outcome.state === "restored" && (
-              <div className="space-y-2">
-                <div role="status" className="rounded-md border border-ok/40 bg-ok-surface p-3 text-body">
-                  <p className="font-medium text-ok-foreground">Configuration restored · {formatTime(outcome.at)}</p>
-                  <p className="mt-0.5">Core checks every feed provider right away. Until their feeds have been downloaded again, edges keep the bundle versions they run.</p>
-                </div>
-                {outcome.result.missing_secrets.length > 0 && (
-                  <div role="alert" className="rounded-md border border-attention/50 bg-attention-surface p-3 text-body">
-                    <p className="font-medium text-attention-foreground">{outcome.result.missing_secrets.length === 1 ? "1 secret has no value" : `${outcome.result.missing_secrets.length} secrets have no value`}</p>
-                    <p className="mt-0.5">
-                      {list(outcome.result.missing_secrets, 20)}. {outcome.result.missing_secrets.length === 1 ? "What uses it cannot sign in to its service until the value is set" : "What uses them cannot sign in to their services until the values are set"}:{" "}
-                      <Link to="/secrets" className="font-medium underline underline-offset-2">
-                        open Secrets
-                      </Link>
-                      .
-                    </p>
-                  </div>
-                )}
-                {outcome.result.warnings.length > 0 && (
-                  <div role="alert" className="rounded-md border border-attention/50 bg-attention-surface p-3 text-body">
-                    <p className="font-medium text-attention-foreground">Restored, with {outcome.result.warnings.length === 1 ? "a warning" : `${outcome.result.warnings.length} warnings`} from core</p>
-                    <ul className="mt-1 list-disc space-y-0.5 pl-5">
-                      {outcome.result.warnings.map((w, i) => (
-                        <li key={i}>
-                          <SafeText>{w}</SafeText>
-                        </li>
-                      ))}
-                    </ul>
-                  </div>
-                )}
-              </div>
-            )}
-            {outcome.state === "refused" && (
-              <div role="alert" className="rounded-md border border-critical/40 bg-critical-surface p-3 text-body" data-slot="restore-error">
-                <p className="font-medium text-critical-foreground">Core refused the restore. Nothing was changed. · {formatTime(outcome.at)}</p>
-                <p className="mt-0.5 break-words">
-                  <SafeText>{exportRefusal(outcome.error, "restore")}</SafeText>
-                </p>
-                {issues.length > 0 && (
-                  <ul className="mt-1 list-disc space-y-0.5 pl-5 text-small" aria-label="What the file fails">
-                    {issues.map((i, n) => (
-                      <li key={n}>
-                        <span className="font-mono">
-                          {i.entity} {escapeControl(i.id)}
-                          {i.field ? `.${i.field}` : ""}
-                        </span>
-                        : <SafeText>{i.message}</SafeText>
-                      </li>
-                    ))}
-                  </ul>
-                )}
-              </div>
-            )}
-            {outcome.state === "not-sent" && (
-              <div role="alert" className="rounded-md border border-critical/40 bg-critical-surface p-3 text-body" data-slot="restore-error">
-                <p className="font-medium text-critical-foreground">The file did not reach core whole. Nothing was changed. · {formatTime(outcome.at)}</p>
-                <p className="mt-0.5 break-words">
-                  <SafeText>{exportRefusal(outcome.error, "restore")}</SafeText>
-                </p>
-                <p className="mt-0.5">The request ended before the last of the file had been sent, and core starts a restore only once it has the whole file. Check the connection to core, then restore again. Should core report a restore after all, this page says so here.</p>
-              </div>
-            )}
-            {outcome.state === "unknown" &&
-              (outcome.seen ? (
-                <div role="alert" className="rounded-md border border-attention/50 bg-attention-surface p-3 text-body">
-                  <p className="font-medium text-attention-foreground">Core reports that a restore ran</p>
-                  <p className="mt-0.5">The answer to your restore was lost, and core has reported a restore since the file was sent. Unless someone else restored at the same moment, it was yours. What it warned about and which secrets lack a value did not reach this page: check Secrets and Overview.</p>
-                </div>
-              ) : (
-                <div role="alert" className="rounded-md border border-attention/50 bg-attention-surface p-3 text-body" data-slot="restore-error">
-                  <p className="font-medium text-attention-foreground">No answer from core: it is not known whether the restore ran · {formatTime(outcome.at)}</p>
-                  <p className="mt-0.5 break-words">
-                    <SafeText>{exportRefusal(outcome.error, "restore")}</SafeText>
-                  </p>
-                  <p className="mt-0.5">The whole file had been sent when the answer was lost, so the restore may have run or may still be running. This page has read everything again and says here when core reports a restore; do not restore again before checking what the pages show now.</p>
-                </div>
-              ))}
-          </li>
+        {recover.isError && lostAnswer(recover.error) && (
+          <p role="alert" className="text-body text-attention-foreground" data-slot="recovery-unknown">
+            <SafeText>{`Core's answer was lost (${refusal(recover.error)}): it may have taken the backup. Its operations below say so once core answers.`}</SafeText>
+          </p>
         )}
-      </ol>
+        {status.isError && <ErrorState error={status.error} onRetry={() => void status.refetch()} />}
+        {data && (current || data.recent.length > 0) && (
+          <ol className="space-y-3 border-t pt-3 text-body" aria-live="polite">
+            {current && <OperationLine op={current} restarting={restarting} />}
+            {data.recent.map((op) => (
+              <OperationLine key={op.id} op={op} restarting={false} />
+            ))}
+          </ol>
+        )}
+      </div>
       <AlertDialog open={confirming} onOpenChange={setConfirming}>
         <AlertDialogContent>
           <AlertDialogHeader>
-            <AlertDialogTitle>Replace the current configuration with this file?</AlertDialogTitle>
+            <AlertDialogTitle>Replace this instance with the backup?</AlertDialogTitle>
             <AlertDialogDescription asChild>
               <div className="space-y-2 text-body text-foreground">
                 <p>
-                  The current configuration, alerts, history, query log and charts are replaced or deleted as listed on the page. This cannot be undone{exportedHere ? " except by restoring the export you just made" : ", and you chose to go on without a fresh export"}.
+                  Once core accepts the file, it restarts and everything this instance holds now is replaced, as listed on the page. Core keeps the current state
+                  for 7 days, or until another recovery replaces it. Download a backup of it first if you may want it later.
                 </p>
-                <p className="font-mono text-small break-all">{file ? escapeControl(file.name) : ""}</p>
+                <p className="font-mono text-small break-all">{file ? `${escapeControl(file.name)} (${formatBytes(file.size)})` : ""}</p>
               </div>
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
             <AlertDialogCancel>Cancel</AlertDialogCancel>
-            <AlertDialogAction destructive onClick={() => file && restore.mutate(file)}>
-              Restore configuration
+            <AlertDialogAction destructive onClick={() => file && recover.mutate(file)}>
+              Recover from this backup
             </AlertDialogAction>
           </AlertDialogFooter>
         </AlertDialogContent>
@@ -576,8 +387,8 @@ function RestorePanel({ draftDirty }: { draftDirty: boolean }) {
 export function BackupTab({ draftDirty }: { draftDirty: boolean }) {
   return (
     <div className="space-y-4">
-      <ExportPanel />
-      <RestorePanel draftDirty={draftDirty} />
+      <BackupPanel />
+      <RecoverPanel draftDirty={draftDirty} />
     </div>
   );
 }

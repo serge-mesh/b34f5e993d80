@@ -175,13 +175,8 @@ impl EvidenceRule {
 pub struct Capture {
     /// Bytes in use.
     used: AtomicU64,
-    /// `used` was counted from the tables since start (or since the last restore).
+    /// `used` was counted from the tables since start.
     counted: AtomicBool,
-    /// A restore replaced the evidence tables: the rules' lookup columns are re-derived and
-    /// the backfills of rules made before it (`restored_at`), which pointed into the logs the
-    /// restore empties, dropped (core.md §2).
-    restored: AtomicBool,
-    restored_at: std::sync::Mutex<String>,
     /// The backfill worker runs (it was started) and its wake.
     worker: AtomicBool,
     wake: tokio::sync::Notify,
@@ -192,8 +187,6 @@ impl Default for Capture {
         Self {
             used: AtomicU64::new(0),
             counted: AtomicBool::new(false),
-            restored: AtomicBool::new(false),
-            restored_at: std::sync::Mutex::new(String::new()),
             worker: AtomicBool::new(false),
             wake: tokio::sync::Notify::new(),
         }
@@ -304,35 +297,15 @@ impl Capture {
         Ok(n)
     }
 
-    /// Makes `used` the stored bytes before anything is admitted: after start, an alert delete
-    /// or a restore, it recounts (core.md §9: the budget holds what is already stored). After a
-    /// restore it also re-derives the rules' lookup columns and drops their backfills, which
-    /// named partitions the restore emptied. Call it on the writer, inside the transaction that
-    /// admits (every admission in this module does).
+    /// Makes `used` the stored bytes before anything is admitted: after start or an alert
+    /// delete, it recounts (core.md §9: the budget holds what is already stored). Call it on the
+    /// writer, inside the transaction that admits (every admission in this module does).
     pub fn ensure_counted(&self, c: &Connection) -> rusqlite::Result<()> {
-        if self.restored.swap(false, Ordering::SeqCst) {
-            let at = self.restored_at.lock().map(|g| g.clone()).unwrap_or_default();
-            if let Err(e) = normalize_rules(c, Some(&at)) {
-                self.restored.store(true, Ordering::SeqCst);
-                return Err(e);
-            }
-            self.counted.store(false, Ordering::SeqCst);
-        }
         if !self.counted.load(Ordering::SeqCst) {
-            normalize_rules(c, None)?;
+            normalize_rules(c)?;
             self.recount(c)?;
         }
         Ok(())
-    }
-
-    /// The evidence tables were replaced (a config restore, core.md §2): recount before the next
-    /// admission, re-derive the rules' lookup columns and drop their backfills.
-    pub fn invalidate(&self) {
-        if let Ok(mut g) = self.restored_at.lock() {
-            *g = crate::util::now_ts();
-        }
-        self.restored.store(true, Ordering::SeqCst);
-        self.counted.store(false, Ordering::SeqCst);
     }
 
     /// Evidence was deleted outside this module (an alert deleted with its evidence): recount
@@ -678,10 +651,9 @@ pub(crate) fn insert_rule_in(c: &Connection, alert_id: i64, rule: &EvidenceRule)
     Ok(n > 0)
 }
 
-/// Re-derives the rules' lookup columns from `rule_json` where they are missing (a rule stored or
-/// restored without them); with `restored_at`, also drops the backfills of rules made before
-/// then (after a restore: the logs they named are gone, core.md §2).
-fn normalize_rules(c: &Connection, restored_at: Option<&str>) -> rusqlite::Result<()> {
+/// Re-derives the rules' lookup columns from `rule_json` where they are missing (a rule stored
+/// without them).
+fn normalize_rules(c: &Connection) -> rusqlite::Result<()> {
     let rows: Vec<(i64, String)> = {
         let mut st = c.prepare(
             "SELECT alert_id, rule_json FROM alert_evidence_rules
@@ -697,12 +669,6 @@ fn normalize_rules(c: &Connection, restored_at: Option<&str>) -> rusqlite::Resul
         c.execute(
             "UPDATE alert_evidence_rules SET domain = ?2, answers = ?3, has_ips = ?4 WHERE alert_id = ?1",
             params![id, rule.lookup_domain(), rule.answers, !rule.ips.is_empty()],
-        )?;
-    }
-    if let Some(at) = restored_at {
-        c.execute(
-            "UPDATE alert_evidence_rules SET backfill_json = NULL WHERE backfill_json IS NOT NULL AND created_at <= ?1",
-            [at],
         )?;
     }
     Ok(())
@@ -731,44 +697,22 @@ pub fn raise_security_with_rule_in(
 /// backfill, then wakes the backfill worker (or, when none runs, backfills here). Idempotent;
 /// a rule stored earlier only has its backfill resumed.
 pub async fn start(state: &AppState, alert_id: i64, rule: EvidenceRule) -> anyhow::Result<()> {
-    start_since(state, state.restore.generation(), alert_id, rule).await
-}
-
-/// [`start`] for an alert raised in restore generation `generation`
-/// ([`crate::config::export::RestoreGate`]): after a restore it stores and copies nothing, since
-/// the restored alert with that id is another one (core.md §2).
-pub async fn start_since(
-    state: &AppState,
-    generation: u64,
-    alert_id: i64,
-    rule: EvidenceRule,
-) -> anyhow::Result<()> {
-    let gate = state.restore.clone();
-    let current = state
+    state
         .db
-        .write(move |c| {
-            if !gate.is_current(generation) {
-                return Ok(false);
-            }
-            insert_rule_in(c, alert_id, &rule)?;
-            Ok::<_, anyhow::Error>(true)
-        })
+        .write(move |c| insert_rule_in(c, alert_id, &rule).map_err(anyhow::Error::from))
         .await?;
-    if !current {
-        return Ok(());
-    }
     if state.analysis.capture.worker.load(Ordering::SeqCst) {
         wake_backfills(state);
         return Ok(());
     }
-    run_backfill(state, generation, alert_id).await
+    run_backfill(state, alert_id).await
 }
 
 /// Runs alert `alert_id`'s backfill to its end here (callers without the worker, and tests).
-pub async fn run_backfill(state: &AppState, generation: u64, alert_id: i64) -> anyhow::Result<()> {
+pub async fn run_backfill(state: &AppState, alert_id: i64) -> anyhow::Result<()> {
     // Bounded: each step finishes a window of one partition; a backfill names at most
     // MAX_BACKFILL_HOURS partitions of bounded size.
-    while backfill_step(state, generation, alert_id).await? == Step::More {}
+    while backfill_step(state, alert_id).await? == Step::More {}
     Ok(())
 }
 
@@ -779,16 +723,12 @@ pub enum Step {
     More,
     /// The backfill is done (or the rule is gone).
     Done,
-    /// A restore committed since `generation`: nothing was written, and the backfill this
-    /// generation started is over (core.md §2).
-    Stopped,
 }
 
 /// One backfill step of alert `alert_id` (see the module docs): reads one window of the first
 /// partition with work left, then copies and counts its matching records and advances the work
-/// in one transaction, only while no restore committed since `generation` and the work is still
-/// what this step read.
-pub async fn backfill_step(state: &AppState, generation: u64, alert_id: i64) -> anyhow::Result<Step> {
+/// in one transaction, only while the work is still what this step read.
+pub async fn backfill_step(state: &AppState, alert_id: i64) -> anyhow::Result<Step> {
     let row: Option<(String, Option<String>)> = state
         .db
         .read(move |c| {
@@ -868,14 +808,10 @@ pub async fn backfill_step(state: &AppState, generation: u64, alert_id: i64) -> 
     let per_alert = settings.alerts.evidence_per_alert;
     let total = u64::from(settings.alerts.evidence_total_mib) * 1024 * 1024;
     let an = state.analysis.clone();
-    let gate = state.restore.clone();
     let alerts = state.alerts.clone();
     let outcome = state
         .db
         .write(move |c| {
-            if !gate.is_current(generation) {
-                return Ok(Step::Stopped);
-            }
             let tx = c.transaction()?;
             an.capture.ensure_counted(&tx)?;
             let cur: Option<Option<String>> = tx
@@ -886,7 +822,7 @@ pub async fn backfill_step(state: &AppState, generation: u64, alert_id: i64) -> 
                 )
                 .optional()?;
             if cur.flatten().as_deref() != Some(read_json.as_str()) {
-                // Another step, a delete or a restore changed the work since it was read: copy
+                // Another step or a delete changed the work since it was read: copy
                 // nothing (keeping what ensure_counted did); the next step reads it again.
                 tx.commit()?;
                 return Ok(Step::More);
@@ -1012,10 +948,9 @@ pub fn start_backfills(state: &SharedState) {
                     _ = st.shutdown.cancelled() => return,
                     _ = st.analysis.paused_at(super::analysis::FailPoint::BeforeBackgroundBackfill) => {}
                 }
-                let generation = st.restore.generation();
                 let st2 = st.clone();
                 let job = st.scheduler.light.spawn(Some("evidence_backfill"), async move {
-                    backfill_step(&st2, generation, id).await
+                    backfill_step(&st2, id).await
                 });
                 let Some(job) = job else {
                     // The light lane is at its admission cap: try again shortly.

@@ -38,9 +38,8 @@
 //!     finished, or [`DRY_RUN_HOLD`] has passed since core first saw it, builds apply the split the
 //!     bundle's builds last applied (none: every key hot), so feed updates keep going out; the
 //!     report (or the end of the hold) builds the split. A proposal that moves every feed back to
-//!     hot waits too when the split last applied had cold keys (it is a tier change). The split
-//!     last applied survives a config restore (`config::export::TABLES`); rows of bundles no
-//!     longer configured go ([`submit_dry_runs`]).
+//!     hot waits too when the split last applied had cold keys (it is a tier change). Rows of
+//!     bundles no longer configured go ([`submit_dry_runs`]).
 //!
 //! `last_hit_at` is written by attribution and core's check of unchecked cold lookups
 //! (`logs::analysis`).
@@ -603,7 +602,7 @@ pub async fn submit_dry_runs(state: &SharedState) {
 }
 
 /// Drops the `tier_dry_runs` rows of bundles the configuration no longer has as block bundles
-/// (deleted, or gone in a restore, which keeps the table for the bundles it restores).
+/// (deleted, or gone in an instance recovery).
 async fn forget_unconfigured(state: &SharedState) -> Result<()> {
     let model = state.config.model().await?;
     let keep: std::collections::HashSet<String> = model

@@ -4,10 +4,10 @@
 //! bookkeeping, registers the version's blobs, inserts the `bundle_versions` row (with
 //! `feed_runs_json`), records the build in `bundle_builds`, applies the guardrail alerts and
 //! empties the work tables. So the version, the materialised state and the
-//! alerts follow one another in commit order, or none of them happens. A build whose setup came
-//! before a config restore's commit commits nothing (core.md §2): it read pre-restore entries.
-//! Nor does the build of a bundle deleted meanwhile (it is retired again). Then the edges'
-//! config objects are re-rendered (`changed`), and the browser lists and warnings follow. A bundle
+//! alerts follow one another in commit order, or none of them happens. The build of a bundle
+//! deleted meanwhile commits nothing (it is retired again). What the commit sets off outside the
+//! compiler goes through its [`super::publication::Publication`] (#18): the UI event, the edges'
+//! config objects, the browser lists and the warnings. A bundle
 //! deleted and created again with its id is another incarnation, retired the same way. A
 //! definition saved while the build ran, other than the one it built, asks for one more build
 //! (#168): the config watch compared it with the version before, so a change reverted
@@ -32,8 +32,6 @@ enum Ended {
     /// The version is in: the alerts it changed, the head it published (if new), and the keys
     /// it changed (when few enough to list).
     Committed(Changes, Option<String>, Option<Vec<String>>),
-    /// A config restore committed since the build's setup.
-    Restored,
     /// The bundle is no longer defined, or was created again since the build's setup.
     Deleted,
 }
@@ -181,11 +179,9 @@ pub async fn commit(state: &SharedState, bundle: &str, ctx: Ctx, started: std::t
     let touched_ip = ctx.touched.ip;
     let changed_keys =
         ctx.stats.keys_added + ctx.stats.keys_deleted + ctx.stats.keys_changed + ctx.stats.moves;
-    let generation = ctx.generation;
     let incarnation = ctx.incarnation;
-    let gate = state.restore.clone();
-    // Tests: a restore that commits here, after the step checked the generation, is caught by
-    // the check inside the write.
+    // Tests: a change that commits here, after the step read its state, is caught by the checks
+    // inside the write.
     if let Some(pause) = state.compiler.take_commit_pause() {
         pause.await;
     }
@@ -218,13 +214,6 @@ pub async fn commit(state: &SharedState, bundle: &str, ctx: Ctx, started: std::t
             // One publication (decision 0003): the key set's files are placed already; the
             // transaction names them and the view is swapped right after its commit.
             let p = crate::store::publish::publish(c, Vec::new(), |tx, swaps| {
-            // A config restore committed since the build read its feeds (core.md §2): nothing of
-            // it is committed, only its work rows go. Checked on the writer, so it is ordered
-            // with the restore's own commit.
-            if !gate.is_current(generation) {
-                let work = store::clear_work(tx, &b)?;
-                return Ok(Decision::Drop(Outcome(Ended::Restored, work)));
-            }
             // The bundle was deleted while it built (#168), and perhaps created again with its
             // id (another incarnation): its retirement may have run already, so nothing of it is
             // committed and it is retired again below; a bundle created again builds afresh.
@@ -438,11 +427,6 @@ pub async fn commit(state: &SharedState, bundle: &str, ctx: Ctx, started: std::t
     state.retention.note_build_work(state.clock.instant(), work);
     let (ch, published, changed) = match committed {
         Ended::Committed(ch, published, changed) => (ch, published, changed),
-        Ended::Restored => {
-            tracing::info!(bundle = %bundle, "bundle build ended by a config restore; it builds again");
-            super::rebuild_after_restore(state, bundle);
-            return Ok(());
-        }
         Ended::Deleted => {
             tracing::info!(bundle = %bundle, "bundle deleted (or created again) while it built; nothing committed");
             return super::retire(state, bundle).await;
@@ -451,23 +435,12 @@ pub async fn commit(state: &SharedState, bundle: &str, ctx: Ctx, started: std::t
     state.alerts.announce(ch);
     tracing::info!(bundle = %bundle, mode = mode.as_str(), head = ?head_id.as_deref().map(picket_api::ids::short_id),
         changed = changed_keys, ms = picket_api::duration::as_millis_u64(started.elapsed()), "bundle built");
-    if let Ok(data) = serde_json::to_value(crate::web::events::BundleVersionEvent {
-        bundle: bundle.to_string(),
-        head: head_id.clone(),
-        published: published.is_some(),
-        stats: serde_json::to_value(&stats).unwrap_or_default(),
-    }) {
-        state.events.send("bundle_version", data);
-    }
     // Announced once everything the build sets off below has run.
     let built = super::BuildEvent::Built {
         bundle: bundle.to_string(),
         head: head_id.clone(),
         published: published.is_some(),
     };
-    if published.is_some() {
-        state.edges.publisher.trigger(None);
-    }
     // Other bundles' overlays this build found largest on an edge past its overlay budget: their
     // compaction builds (bundles.md §5; core.md §3 P2).
     for (other, parts) in compact_requests {
@@ -506,19 +479,23 @@ pub async fn commit(state: &SharedState, bundle: &str, ctx: Ctx, started: std::t
     } else {
         changed
     };
-    state
-        .lists
-        .bundle_built(
-            state,
-            bundle,
-            touched_browser,
-            changed.as_deref(),
+    // What it sets off outside the compiler (#18; `publication` module docs): the UI event, the
+    // edges' config objects naming a new head, the browser lists, and the block bundle's open
+    // warnings, checked again after a definition change (a feed may have left) or changed IP
+    // rules (one may have gone; bundles.md §3).
+    if let Some(p) = state.compiler.publication() {
+        p.committed(&super::publication::Committed {
+            bundle: bundle.to_string(),
+            head: head_id.clone(),
+            published: published.is_some(),
+            stats: serde_json::to_value(&stats).unwrap_or_default(),
+            browser_changed: touched_browser,
+            changed_keys: changed,
             segments_changed,
-        )
+            recheck_warnings: mode != Mode::Incremental || touched_ip,
+        })
         .await;
-    // A definition change (a feed may have left) or changed IP rules (one may have gone)
-    // re-checks the block bundle's open warnings (bundles.md §3).
-    super::warn::bundle_built(state, bundle, mode != Mode::Incremental || touched_ip).await;
+    }
     // A definition saved while the build ran, other than the one it built (#168): one more
     // build takes it. Read after the commit, so a save the config watch compared with the
     // previous version (and found nothing to do) is seen here, and a later one there.

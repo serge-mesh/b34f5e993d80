@@ -10,14 +10,15 @@ import { API_BASE, request } from "./http";
 import { pagesLoaded, qk, refreshPagedLists } from "./queries";
 import { nextOrder } from "./order";
 import { WS_SESSION_ENDED, session } from "./session";
-import type { AlertEvent, AlertEventItem, DnssecEvent, FeedRunEvent, FeedRunItem, JobEvent, JobsView, LancaEvent, RestoreEvent, TempAllowEvent, UiEventFrame } from "./types";
+import type { AlertEvent, AlertEventItem, DnssecEvent, FeedRunEvent, FeedRunItem, JobEvent, JobsView, LancaEvent, TempAllowEvent, UiEventFrame } from "./types";
 import { timeOrder } from "@/lib/format";
 
 /**
- * The UI events core sends (its OpenAPI `UiEventFrame`: api.md §7's five, and core's `restore`,
+ * The UI events core sends (its OpenAPI `UiEventFrame`: api.md §7's five, and core's
  * `temp_allow`, `dnssec`, `dnssec_queued`, `lanca` and `lanca_served`, which the spec doesn't name
  * yet), `lagged` (core dropped events for this socket), and `resync`, which the UI itself gives its
- * listeners after a reconnect or a restore (events may have been missed, or everything changed).
+ * listeners after a reconnect or once an instance recovery replaced core's data (events may have
+ * been missed, or everything changed).
  */
 export type UiEventType = UiEventFrame["type"] | "resync";
 
@@ -83,7 +84,7 @@ export function parseEvent(raw: unknown): UiEvent | null {
 }
 
 /**
- * Refetches everything after events may have been missed (a reconnect, `lagged`, a restore),
+ * Refetches everything after events may have been missed (a reconnect, `lagged`, a recovery),
  * except a manual feed's file (up to the download cap, qk.manualFile): an open editor reads its
  * runs on `resync`/`lagged` and reloads only when another writer changed the file; a closed
  * editor's cached file is only marked stale (a missed `feed_run` may have changed it), so the
@@ -145,23 +146,23 @@ export function invalidateFresh(qc: QueryClient, filters: QueryFilters | QueryFi
 
 /**
  * After everything may have changed without events saying what: a reconnect (events missed), or
- * a restore, which replaces all data (core.md §2 Export and restore): core's `restore` event tells
- * every open tab, and the tab that restored resyncs on core's answer too, in case its socket is
- * down. Refetches as `invalidateAll` does, replacing reads still in flight, and gives listeners
- * `resync`, so an open manual-feed editor checks its runs and reloads only when another writer
- * changed its file, keeping its draft rules. After a `restore` (`data.restore`: `isRestore`),
- * core holds each manual file with the export's own save time, which can be older than saves the
- * page knew: closed editors' cached files are dropped, and each feed page forgets the saves it
- * knew, its open editor reading the file again (manual-line.ts `restored`).
+ * an instance recovery that replaced core's data (decision record 0240; app-shell.tsx sees the
+ * new dataset in core's identity, read each time the socket opens). Refetches as `invalidateAll`
+ * does, replacing reads still in flight, and gives listeners `resync`, so an open manual-feed
+ * editor checks its runs and reloads only when another writer changed its file, keeping its draft
+ * rules. After a replacement (`data.replaced`: `isReplaced`), core holds each manual file as the
+ * backup had it, whose save time can be older than saves the page knew: closed editors' cached
+ * files are dropped, and each feed page forgets the saves it knew, its open editor reading the
+ * file again (manual-line.ts `replaced`).
  */
-export function resync(qc: QueryClient, restore = false) {
+export function resync(qc: QueryClient, replaced = false) {
   invalidateAll(qc);
-  if (restore) qc.removeQueries({ queryKey: qk.manualFile("").slice(0, 1), type: "inactive" });
-  for (const l of [...listeners]) l({ type: "resync", data: restore ? { restore: true } : null });
+  if (replaced) qc.removeQueries({ queryKey: qk.manualFile("").slice(0, 1), type: "inactive" });
+  for (const l of listeners) l({ type: "resync", data: replaced ? { replaced: true } : null });
 }
 
-/** Whether a listener's `resync` is a restore's (`resync(qc, true)`). */
-export const isRestore = (ev: UiEvent) => ev.type === "resync" && (ev.data as { restore?: unknown } | null)?.restore === true;
+/** Whether a listener's `resync` is a replacement's (`resync(qc, true)`). */
+export const isReplaced = (ev: UiEvent) => ev.type === "resync" && (ev.data as { replaced?: unknown } | null)?.replaced === true;
 
 /**
  * Whether a `temp_allow` event (coalesced: the edges whose allows changed since the previous one)
@@ -219,96 +220,6 @@ export function lancaEventOf(data: unknown): LancaEvent | null {
   return typeof d.root === "string" && typeof d.previous === "string" && typeof d.current === "string" ? { event: d.event, root: d.root, previous: d.previous, current: d.current } : null;
 }
 
-/**
- * The restore generations each query client (a page) has re-read everything for: core's `restore`
- * event and the restoring tab's own answer carry the same `generation` (core 07acc1c), so that
- * tab re-reads once, on whichever comes first. Forgotten when the event socket closes or opens
- * again: core may have restarted, counting from the start again (the reconnect re-reads anyway).
- */
-const restoresRead = new WeakMap<QueryClient, number[]>();
-const RESTORES_KEPT = 16;
-
-/**
- * The restore whose own `restore` event a page still waits for on its open socket, the restore's
- * answer having come first (settings.tsx): core sends every event noted before a restore ahead of
- * its `restore` event (core 4e4f53d), so until that event comes, the events arriving were sent
- * before the restore, and an open manual-feed editor takes no save from them (feed-detail.tsx).
- * Waited for only on a socket that was open as the restore was sent (`resyncForRestore`);
- * forgotten when that event or a later restore's comes, when the socket closes or opens again
- * (that re-reads everything), or after RESTORE_EVENT_WAIT_MS (`endRestoreWait`).
- */
-const restoreAwaited = new WeakMap<QueryClient, { generation: number; timer: ReturnType<typeof setTimeout> }>();
-
-/**
- * How long a page waits for its restore's own event (`restoreAwaited`): far longer than core takes
- * to send the events noted before it (a stalled socket is dropped after 10 s a frame, web/events.rs
- * SEND_DEADLINE). The event comes unless the restore committed before core subscribed the socket.
- */
-export const RESTORE_EVENT_WAIT_MS = 60_000;
-
-/** True while the events this page receives were sent before the restore it has re-read for (`restoreAwaited`). */
-export const beforeRestoreEvent = (qc: QueryClient) => restoreAwaited.has(qc);
-
-/** Ends the page's wait for its restore's own event, if any (`restoreAwaited`). */
-function endRestoreWait(qc: QueryClient) {
-  clearTimeout(restoreAwaited.get(qc)?.timer);
-  restoreAwaited.delete(qc);
-}
-
-/**
- * Waits for the restore of `generation`'s own event (`restoreAwaited`). Should it not come within
- * RESTORE_EVENT_WAIT_MS, the socket was subscribed after the restore committed, and the events the
- * page skipped meanwhile came after it: the wait ends with a re-read (`resync`; an open editor
- * reads its runs), and the generation no longer counts as read, so an event of it that still comes
- * re-reads once more, resetting what the events before it said.
- */
-function awaitRestoreEvent(qc: QueryClient, generation: number) {
-  endRestoreWait(qc);
-  const timer = setTimeout(() => {
-    restoreAwaited.delete(qc);
-    restoresRead.set(qc, (restoresRead.get(qc) ?? []).filter((g) => g !== generation));
-    resync(qc);
-  }, RESTORE_EVENT_WAIT_MS);
-  restoreAwaited.set(qc, { generation, timer });
-}
-
-/** Where the event socket stood as a restore was sent (`restoreSent`), for its answer (`resyncForRestore`). */
-export interface RestoreSent {
-  connection: number;
-}
-
-/** Taken as the tab sends a restore (settings.tsx), before the request goes. */
-export const restoreSent = (): RestoreSent => ({ connection: connections });
-
-/**
- * Re-reads everything after the restore of `generation` (`resync`), unless this page already did
- * for it; a generation that isn't a whole number re-reads every time. From core's `restore` event,
- * or, with `answer` (`restoreSent`), from the restore's answer in the tab that restored.
- *
- * The answer waits for the restore's own event (`restoreAwaited`) only on the socket that was
- * open as the restore was sent: core sends the event on each socket it subscribed before the
- * restore committed, and subscribes one just after answering its upgrade (web/events.rs `pump`),
- * so the event comes on that socket (or came, and this page re-read then) unless the restore
- * committed in the moment between; the wait then ends after RESTORE_EVENT_WAIT_MS. Otherwise (the
- * socket opened, closed or reopened meanwhile) the event may have come on an earlier socket or
- * before this one subscribed, and never come now: the answer re-reads without waiting, and doesn't
- * count the generation as read, so an event of it that still comes re-reads once more, resetting
- * what the events before it said.
- */
-export function resyncForRestore(qc: QueryClient, generation: unknown, answer?: RestoreSent) {
-  if (typeof generation === "number" && Number.isSafeInteger(generation)) {
-    // The awaited event, or a later restore's (generations only grow on one socket): it came.
-    const awaited = restoreAwaited.get(qc)?.generation;
-    if (!answer && awaited !== undefined && awaited <= generation) endRestoreWait(qc);
-    const seen = restoresRead.get(qc) ?? [];
-    if (seen.includes(generation)) return;
-    const sameSocket = connection === "open" && answer?.connection === connections;
-    if (!answer || sameSocket) restoresRead.set(qc, [...seen, generation].slice(-RESTORES_KEPT));
-    if (sameSocket) awaitRestoreEvent(qc, generation);
-  }
-  resync(qc, true);
-}
-
 function field(data: unknown, key: string): string | undefined {
   const v = data && typeof data === "object" ? (data as Record<string, unknown>)[key] : undefined;
   return typeof v === "string" ? v : undefined;
@@ -316,7 +227,7 @@ function field(data: unknown, key: string): string | undefined {
 
 /**
  * The queries events keep fresh, by key prefix: those an event may mark stale (`applyEvent`; a
- * `restore` or `lagged` reads everything), but a provider's backtest, read only when Run asks.
+ * `lagged` or a reconnect reads everything), but a provider's backtest, read only when Run asks.
  * Not a manual feed's file nor an alert's evidence either: their pages decide when to read them.
  */
 const EVENT_KEPT: readonly (readonly unknown[])[] = [
@@ -430,12 +341,6 @@ export function applyEvent(qc: QueryClient, ev: UiEvent) {
       // `lanca.listeners` reads again.
       inv(qk.settings);
       break;
-    case "restore":
-      // A restore committed (from this tab, another, or the CLI): everything is read again, once
-      // per restore in the tab that restored (its answer carries the same generation). Core sent
-      // every event noted before the restore ahead of this one (core 4e4f53d).
-      resyncForRestore(qc, (ev.data as Partial<RestoreEvent> | null)?.generation);
-      break;
     case "job": {
       // A heavy job's start or end with the lanes' state as `GET jobs` gives it (JobEvent): the
       // jobs view takes it as it is (no request); a bundle build's start and end refresh the
@@ -512,16 +417,13 @@ export function jobsOf(j: JobEvent): JobsView {
 type Listener = (ev: UiEvent) => void;
 const listeners = new Set<Listener>();
 
-// The event socket's state, for views that follow events and poll only while it isn't open, and
-// how many times it changed (a socket opening, closing or reconnecting changes it: `restoreSent`).
+// The event socket's state, for views that follow events and poll only while it isn't open.
 let connection: ConnectionState = "closed";
-let connections = 0;
 const connectionListeners = new Set<() => void>();
 
 function setConnection(c: ConnectionState) {
   if (connection === c) return;
   connection = c;
-  connections++;
   for (const l of [...connectionListeners]) l();
 }
 
@@ -639,8 +541,6 @@ export function useEventStream(enabled = true): ConnectionState {
       ws.onopen = () => {
         setState("open");
         backoff = MIN_BACKOFF;
-        restoresRead.delete(qc);
-        endRestoreWait(qc);
         if (wasOpen) resync(qc);
         else invalidateFresh(qc, { predicate: (q) => keptByEvents(q.queryKey) || q.meta?.readOnOpen === true });
         wasOpen = true;
@@ -654,8 +554,6 @@ export function useEventStream(enabled = true): ConnectionState {
       // The tests' fake socket closes without an event: a plain close.
       ws.onclose = (e: CloseEvent | undefined) => {
         setState("closed");
-        restoresRead.delete(qc);
-        endRestoreWait(qc);
         if (e?.code === WS_SESSION_ENDED) {
           // The session the socket opened with ended, but this browser may hold a newer one (a
           // password change made here gives it one). Ask core: a 401 signs the page out
@@ -682,7 +580,6 @@ export function useEventStream(enabled = true): ConnectionState {
     return () => {
       stopped = true;
       clearTimeout(timer);
-      endRestoreWait(qc);
       setConnection("closed");
       if (ws) {
         ws.onclose = null;

@@ -10,7 +10,7 @@
 //!   first matching entry's `feed`, enabled and in no bundle, a new source generation and model
 //!   epoch. At most `feeds.max_per_provider` feeds per provider; the files skipped past the cap
 //!   are kept in `feed_provider_state.skipped_json`. Never more feeds in all than the
-//!   configuration's limit ([`validate::max_entities`] of feeds, the limit a restore enforces):
+//!   configuration's limit ([`validate::max_entities`] of feeds):
 //!   the files skipped for lack of room are counted, with a bounded sample, in
 //!   `feed_provider_state.capacity_skipped_json`, checked in the same transaction that creates
 //!   the feeds, so concurrent provider saves and listings can't overshoot it together.
@@ -413,7 +413,7 @@ pub struct CapacitySkipped {
 }
 
 impl CapacitySkipped {
-    /// The same within [`CAPACITY_SAMPLE`] (a restored document's).
+    /// The same within [`CAPACITY_SAMPLE`].
     pub fn bounded(&self) -> Self {
         Self {
             count: self.count,
@@ -535,8 +535,8 @@ fn apply_selection(
         .collect();
     let mut count = have.len();
     let cap = model.settings.feeds.max_per_provider as usize;
-    // Every feed counts, manual ones and other providers' (the limit validation and a restore
-    // enforce), counted in this transaction.
+    // Every feed counts, manual ones and other providers' (the limit validation enforces),
+    // counted in this transaction.
     let limit = validate::max_entities(EntityKind::Feed);
     let mut out = Applied::default();
     let now = crate::util::now_ts();

@@ -2092,28 +2092,14 @@ async fn auto_created_feeds_stay_within_the_feed_limit() {
         alert_state(&c, "feed_limit_reached:d").await.as_deref() == Some("open")
     })
     .await;
-    // The configuration these paths produced exports and restores, with what was skipped for
-    // lack of room: the warnings stay open, and room freed after the restore still goes to d.
-    let r = ui(&c, Method::GET, "/config/export").send().await.unwrap();
-    assert_eq!(r.status(), StatusCode::OK);
-    let doc: Value = r.json().await.unwrap();
-    assert_eq!(doc["configuration"]["feeds"].as_array().unwrap().len() as i64, LIMIT);
-    let r = ui(&c, Method::PUT, "/config/export").json(&doc).send().await.unwrap();
-    assert_eq!(r.status(), StatusCode::OK, "{}", r.text().await.unwrap());
-    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-    for p in ["d", "hz"] {
-        assert_eq!(
-            alert_state(&c, &format!("feed_limit_reached:{p}")).await.as_deref(),
-            Some("open"),
-            "{p}'s warning holds after the restore"
-        );
-    }
+    assert_eq!(q_i64(&c, "SELECT count(*) FROM feeds WHERE ?1 = ?1", "").await, LIMIT);
+    // Room freed later still goes to d.
     let r = ui(&c, Method::DELETE, "/feeds/filler-3").json(&json!({})).send().await.unwrap();
     assert_eq!(r.status(), StatusCode::OK, "{}", r.text().await.unwrap());
     assert_eq!(
         q_i64(&c, "SELECT count(*) FROM feeds WHERE provider_id = ?1", "d").await,
         1,
-        "freed room goes to d after the restore"
+        "freed room goes to d"
     );
 }
 

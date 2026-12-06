@@ -13,8 +13,8 @@
 // whose copy makes `/alerts/{paged}` one of several edges and comes first on its evidence pages
 // (newest stored first), and core 720be97's evidence cursor refused (`(old cursor)`).
 // Recaptured from core 07acc1c: `lanca_root_changed` for a replaced root, `(null rotate_from)`,
-// the `lanca` events naming the `previous` root, `lanca_served` and `dnssec_queued` events, the
-// restore's `generation`, devices keyed by a former client's name (`laptop`) and by an entry
+// the `lanca` events naming the `previous` root, `lanca_served` and `dnssec_queued` events,
+// devices keyed by a former client's name (`laptop`) and by an entry
 // without MACs (`phone`), the lookup block's record (`/logs/{seq 18}`, a decimal score), every
 // kind of `limit` and the backtest's `days` and `k` out of range (`limits`), and a self-test that
 // passed (this capture's core reached quad9).
@@ -38,7 +38,6 @@ import type { SettingsView, UiEventFrame } from "@/api/types";
 
 export const W5 = w5 as unknown as Record<string, unknown> & {
   "record ids": Record<string, string>;
-  "GET /config/export": Record<string, unknown>;
   /** A few frames of each type core sent on the UI WebSocket while the capture ran. */
   events: Record<string, UiEventFrame[]>;
 };

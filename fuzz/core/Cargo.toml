@@ -141,8 +141,8 @@ doc = false
 bench = false
 
 [[bin]]
-name = "config_restore"
-path = "fuzz_targets/config_restore.rs"
+name = "backup_archive"
+path = "fuzz_targets/backup_archive.rs"
 test = false
 doc = false
 bench = false

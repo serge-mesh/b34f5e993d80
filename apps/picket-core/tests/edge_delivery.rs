@@ -212,7 +212,7 @@ async fn a_flush_that_cant_apply_is_refused_or_retired_never_pending() {
 
 /// #122: an edge's envelope is sealed to the key it reported and holds only the secrets its own
 /// config references; nothing is sent before it reports one, and no value appears in its config,
-/// manifest, an export, the change history or any file core keeps.
+/// manifest, the change history or any file core keeps.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_edge_gets_only_its_secrets_sealed_to_its_key_and_no_value_is_stored_in_clear() {
     let c = common::start_core(plain()).await;
@@ -268,9 +268,6 @@ async fn an_edge_gets_only_its_secrets_sealed_to_its_key_and_no_value_is_stored_
     let (_, _, cfg) = a.config(None).await;
     let text = cfg.to_string();
     assert!(text.contains("${secret:tok}"), "{text}");
-    let r = ui(&c, Method::GET, "/config/export").send().await.unwrap();
-    assert_eq!(r.status(), StatusCode::OK);
-    let export = r.text().await.unwrap();
     let r = ui(&c, Method::GET, "/config-changes?limit=500").send().await.unwrap();
     assert_eq!(r.status(), StatusCode::OK);
     let journal = r.text().await.unwrap();
@@ -280,7 +277,7 @@ async fn an_edge_gets_only_its_secrets_sealed_to_its_key_and_no_value_is_stored_
     let preview = r.text().await.unwrap();
     assert!(preview.contains("${secret:tok}"), "{preview}");
     for value in ["edge-token-value-1", "core-only-value"] {
-        for (what, t) in [("config", &text), ("export", &export), ("history", &journal), ("preview", &preview)] {
+        for (what, t) in [("config", &text), ("history", &journal), ("preview", &preview)] {
             assert!(!t.contains(value), "{value} in the {what}");
         }
         let found = files_holding(c.dir.path(), value.as_bytes());
@@ -759,7 +756,7 @@ async fn an_unpublished_edges_config_get_survives_a_render_failure() {
     common::settled(&c).await;
     unpublished_edge(&c).await;
     c.state.db.write(|db| {
-        db.execute("DROP TABLE restore_holds", [])?;
+        db.execute("DROP TABLE verdict_set_state", [])?;
         Ok::<_, anyhow::Error>(())
     }).await.unwrap();
     assert!(c.state.edges.publisher.render(&c.state, None).await.is_err());

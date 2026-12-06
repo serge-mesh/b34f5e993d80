@@ -602,7 +602,7 @@
         "type": "object"
       },
       "AlertEvent": {
-        "description": "An `alert` event's data (api.md §7): alerts raised, repeated, updated, resolved or deleted,\nor whose evidence changed, since the previous `alert` event (coalesced: at most one a second, plus one when a restore commits).\nRefetch the alert lists (and an alert's evidence that is shown, when `alerts` lists it not\ndeleted, or is truncated). Changes made before a config restore go out in an event sent\nbefore the `restore` event, never after it.",
+        "description": "An `alert` event's data (api.md §7): alerts raised, repeated, updated, resolved or deleted,\nor whose evidence changed, since the previous `alert` event (coalesced: at most one a second).\nRefetch the alert lists (and an alert's evidence that is shown, when `alerts` lists it not\ndeleted, or is truncated).",
         "properties": {
           "alerts": {
             "description": "Each alert that changed, once, with its state after its latest change, in the order of\ntheir first change; at most 64.",
@@ -666,67 +666,6 @@
           "id",
           "kind",
           "state"
-        ],
-        "type": "object"
-      },
-      "AlertExport": {
-        "description": "One alert: its `alerts` row and its child rows, column by column (BLOBs as `{\"b64\": …}`).",
-        "properties": {
-          "alert": {
-            "additionalProperties": true,
-            "type": "object"
-          },
-          "evidence": {
-            "default": [],
-            "items": {
-              "additionalProperties": true,
-              "type": "object"
-            },
-            "type": "array"
-          },
-          "evidence_answers": {
-            "default": [],
-            "items": {
-              "additionalProperties": true,
-              "type": "object"
-            },
-            "type": "array"
-          },
-          "evidence_counts": {
-            "default": [],
-            "items": {
-              "additionalProperties": true,
-              "type": "object"
-            },
-            "type": "array"
-          },
-          "evidence_rule": {
-            "additionalProperties": true,
-            "default": null,
-            "type": [
-              "object",
-              "null"
-            ]
-          },
-          "history": {
-            "default": [],
-            "items": {
-              "additionalProperties": true,
-              "type": "object"
-            },
-            "type": "array"
-          },
-          "wire_examples": {
-            "default": [],
-            "items": {
-              "additionalProperties": true,
-              "type": "object"
-            },
-            "type": "array"
-          }
-        },
-        "required": [
-          "alert"
         ],
         "type": "object"
       },
@@ -1122,32 +1061,6 @@
         ],
         "type": "object"
       },
-      "AppliedBlob": {
-        "properties": {
-          "file": {
-            "$ref": "#/components/schemas/B64File",
-            "description": "The blob, base64 in chunks."
-          },
-          "updated_at": {
-            "default": null,
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "version": {
-            "default": null,
-            "type": [
-              "string",
-              "null"
-            ]
-          }
-        },
-        "required": [
-          "file"
-        ],
-        "type": "object"
-      },
       "Applies": {
         "description": "Whether a setting does something, and why not.",
         "properties": {
@@ -1451,12 +1364,46 @@
         ],
         "type": "object"
       },
-      "B64File": {
-        "description": "A file in base64: a list of chunks (each at most 786432 bytes, 768 KiB, decoded, each\ndecoding on its own). A restore reads only this form.",
-        "items": {
-          "type": "string"
+      "BackupFile": {
+        "description": "An instance backup: a tar archive compressed as one zstd frame (decision record 0240). Its first entry is manifest.json; core restores a backup made by a release with the same core.db schema version.",
+        "format": "binary",
+        "type": "string"
+      },
+      "BackupInfo": {
+        "description": "What a recovered instance was made from: its backup's manifest, in short.",
+        "properties": {
+          "bytes": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "core_version": {
+            "type": "string"
+          },
+          "created_at": {
+            "type": "string"
+          },
+          "files": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "fingerprint": {
+            "type": "string"
+          },
+          "instance_id": {
+            "type": "string"
+          }
         },
-        "type": "array"
+        "required": [
+          "created_at",
+          "core_version",
+          "instance_id",
+          "fingerprint",
+          "files",
+          "bytes"
+        ],
+        "type": "object"
       },
       "BlockResponse": {
         "properties": {
@@ -2760,151 +2707,6 @@
         ],
         "type": "object"
       },
-      "Configuration": {
-        "description": "The configuration part.",
-        "properties": {
-          "bundles": {
-            "default": [],
-            "items": {
-              "$ref": "#/components/schemas/BundleDef"
-            },
-            "type": "array"
-          },
-          "clients": {
-            "default": [],
-            "items": {
-              "$ref": "#/components/schemas/ClientDef"
-            },
-            "type": "array"
-          },
-          "edges": {
-            "default": [],
-            "items": {
-              "$ref": "#/components/schemas/EdgeDef"
-            },
-            "type": "array"
-          },
-          "feed_intents": {
-            "additionalProperties": true,
-            "description": "Each feed's stored intent, by id: the parsing settings and update gates it sets. `feeds`\nkeeps the effective definitions. A feed left out stores every setting it holds.",
-            "type": "object"
-          },
-          "feed_provider_intents": {
-            "additionalProperties": true,
-            "description": "Each feed provider's stored intent, by id (#70, `config::feed_live`): the `config` keys\nand `trigger` it sets. `feed_providers` keeps the effective definitions, with the feed\npreset each names. A provider left out stores every field its definition holds.",
-            "type": "object"
-          },
-          "feed_providers": {
-            "default": [],
-            "items": {
-              "$ref": "#/components/schemas/FeedProviderDef"
-            },
-            "type": "array"
-          },
-          "feeds": {
-            "default": [],
-            "items": {
-              "$ref": "#/components/schemas/FeedDef"
-            },
-            "type": "array"
-          },
-          "forward_zones": {
-            "default": [],
-            "items": {
-              "$ref": "#/components/schemas/ForwardZoneDef"
-            },
-            "type": "array"
-          },
-          "listeners": {
-            "default": [],
-            "items": {
-              "$ref": "#/components/schemas/ListenerDef"
-            },
-            "type": "array"
-          },
-          "lookup_provider_intents": {
-            "additionalProperties": true,
-            "description": "Each lookup provider's stored intent, by id (#12, `config::live`): the overrides it\nstores, without what it inherits from the code defaults and its preset. `lookup_providers`\nkeeps the effective definitions (what a release without live defaults reads). A provider\nleft out (a document from before #12) stores every field its definition holds.",
-            "type": "object"
-          },
-          "lookup_providers": {
-            "default": [],
-            "items": {
-              "$ref": "#/components/schemas/LookupProviderDef"
-            },
-            "type": "array"
-          },
-          "networks": {
-            "default": [],
-            "description": "The admin's networks; the built-in ones come with the release.",
-            "items": {
-              "$ref": "#/components/schemas/NetworkDef"
-            },
-            "type": "array"
-          },
-          "profiles": {
-            "default": [],
-            "items": {
-              "$ref": "#/components/schemas/ProfileDef"
-            },
-            "type": "array"
-          },
-          "proxies": {
-            "default": [],
-            "items": {
-              "$ref": "#/components/schemas/ProxyDef"
-            },
-            "type": "array"
-          },
-          "secrets": {
-            "default": [],
-            "description": "Secrets by name only. On restore a name may carry a `value`; one without keeps the stored\nvalue of that secret.",
-            "items": {
-              "$ref": "#/components/schemas/SecretExport"
-            },
-            "type": "array"
-          },
-          "settings": {
-            "additionalProperties": true,
-            "default": {},
-            "description": "The stored settings rows, by key (a key left out has its default).",
-            "type": "object"
-          },
-          "trust_stores": {
-            "default": [],
-            "description": "Named trust stores (PEM certificates only); upstreams and providers name them by id.",
-            "items": {
-              "$ref": "#/components/schemas/TrustStoreDef"
-            },
-            "type": "array"
-          },
-          "upstream_group_intents": {
-            "additionalProperties": true,
-            "description": "Each upstream group's stored intent, by id: its own upstreams, the slots it excludes and\nits overrides.",
-            "type": "object"
-          },
-          "upstream_groups": {
-            "default": [],
-            "items": {
-              "$ref": "#/components/schemas/UpstreamGroupDef"
-            },
-            "type": "array"
-          },
-          "upstream_intents": {
-            "additionalProperties": true,
-            "description": "Each upstream's stored intent, by id (#12, `config::net_live`); `upstreams` keeps the\neffective definitions. A group preset's members aren't exported: the group's intent\nbuilds them again.",
-            "type": "object"
-          },
-          "upstreams": {
-            "default": [],
-            "items": {
-              "$ref": "#/components/schemas/UpstreamDef"
-            },
-            "type": "array"
-          }
-        },
-        "type": "object"
-      },
       "Configured": {
         "description": "What the configuration gives a plain request from the device now.",
         "properties": {
@@ -3541,7 +3343,7 @@
         "type": "object"
       },
       "DnssecEvent": {
-        "description": "A `dnssec` event's data (api.md §7): DNSSEC validation results stored since the previous\n`dnssec` event (coalesced: at most one a second, plus one when a restore commits). Refetch the DNSSEC queue and results.",
+        "description": "A `dnssec` event's data (api.md §7): DNSSEC validation results stored since the previous\n`dnssec` event (coalesced: at most one a second). Refetch the DNSSEC queue and results.",
         "properties": {
           "outcomes": {
             "additionalProperties": {
@@ -3673,7 +3475,7 @@
         "type": "object"
       },
       "DnssecQueuedEvent": {
-        "description": "A `dnssec_queued` event's data (api.md §7): the DNSSEC validation and cross-check queues\nchanged since the previous `dnssec_queued` event (coalesced: at most one a second, plus one when a restore commits). Refetch\nthe DNSSEC queue (`GET dnssec/queue`). Every change to what it shows sends one, except a\nvalidation result stored, which sends `dnssec` instead (the item leaves the queue then), and\na restore, which sends `restore`.",
+        "description": "A `dnssec_queued` event's data (api.md §7): the DNSSEC validation and cross-check queues\nchanged since the previous `dnssec_queued` event (coalesced: at most one a second). Refetch\nthe DNSSEC queue (`GET dnssec/queue`). Every change to what it shows sends one, except a\nvalidation result stored, which sends `dnssec` instead (the item leaves the queue then), and\na recovery, which restarts core.",
         "properties": {
           "crosscheck": {
             "description": "Names queued for the cross-check of unsigned answers (core.md §8 Cross-check).",
@@ -5544,90 +5346,6 @@
         ],
         "type": "object"
       },
-      "ExportDocument": {
-        "description": "The config export document (module docs).",
-        "properties": {
-          "alerts": {
-            "default": [],
-            "description": "Alerts with their history and evidence (each a row of `alerts` and its child rows).",
-            "items": {
-              "$ref": "#/components/schemas/AlertExport"
-            },
-            "type": "array"
-          },
-          "config_changes": {
-            "default": [],
-            "description": "The retained, redacted change journal.",
-            "items": {
-              "additionalProperties": true,
-              "type": "object"
-            },
-            "type": "array"
-          },
-          "configuration": {
-            "$ref": "#/components/schemas/Configuration",
-            "default": {
-              "bundles": [],
-              "clients": [],
-              "edges": [],
-              "feed_providers": [],
-              "feeds": [],
-              "forward_zones": [],
-              "listeners": [],
-              "lookup_providers": [],
-              "networks": [],
-              "profiles": [],
-              "proxies": [],
-              "secrets": [],
-              "settings": {},
-              "trust_stores": [],
-              "upstream_groups": [],
-              "upstreams": []
-            }
-          },
-          "core_version": {
-            "default": null,
-            "description": "The release that wrote it.",
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "exported_at": {
-            "default": null,
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "feed_state": {
-            "default": {
-              "checks": [],
-              "feeds": [],
-              "providers": []
-            },
-            "description": "Feed check history, learned schedules with their epochs, content hashes and staleness\nreferences (feed-scheduling.md §6, §8)."
-          },
-          "format_version": {
-            "description": "The document format. This release writes 2 for configurations containing proxies and 1 otherwise. It reads both formats.",
-            "format": "uint32",
-            "minimum": 0,
-            "type": "integer"
-          },
-          "manual_files": {
-            "default": [],
-            "description": "Each manual feed's file, and its latest applied run's blob when that differs.",
-            "items": {
-              "$ref": "#/components/schemas/ManualFileExport"
-            },
-            "type": "array"
-          }
-        },
-        "required": [
-          "format_version"
-        ],
-        "type": "object"
-      },
       "ExportSettings": {
         "description": "The settings an export carries (feeds.md §4).",
         "properties": {
@@ -6088,7 +5806,7 @@
         "type": "object"
       },
       "FeedRunEvent": {
-        "description": "A `feed_run` event's data (api.md §7): feed runs stored since the previous `feed_run` event\n(coalesced: at most one a second, plus one when a restore commits). Refetch the feeds' and providers' statuses and runs;\n`GET feeds/{id}/runs/{run}` has each run's counts, errors and samples. A run stored before a\nconfig restore is listed in an event sent before the `restore` event, never after it.",
+        "description": "A `feed_run` event's data (api.md §7): feed runs stored since the previous `feed_run` event\n(coalesced: at most one a second). Refetch the feeds' and providers' statuses and runs;\n`GET feeds/{id}/runs/{run}` has each run's counts, errors and samples.",
         "properties": {
           "runs": {
             "description": "The runs stored, in the order they were stored, at most 64: every run of a feed, not only\nits latest (a manual feed's editor places each save a run read).",
@@ -7030,6 +6748,10 @@
       "IdentityInfo": {
         "description": "Core's identity and LAN CA (Settings → Identity).",
         "properties": {
+          "dataset": {
+            "description": "The dataset core serves: a new id after each instance recovery (decision record 0240).\nA page that read another one discards what it read; its changes, sent with\n`X-Picket-Dataset`, are refused (`409 dataset_replaced`).",
+            "type": "string"
+          },
           "fingerprint": {
             "description": "Core's key fingerprint `SHA256:…`, which edges pin.",
             "type": "string"
@@ -7077,7 +6799,8 @@
           "lanca_download",
           "ui_embedded",
           "plain_http",
-          "started_at"
+          "started_at",
+          "dataset"
         ],
         "type": "object"
       },
@@ -7827,7 +7550,7 @@
         ]
       },
       "LancaServedEvent": {
-        "description": "A `lanca_served` event's data (api.md §7): edges' sessions started (a `hello`) or ended, or\ntheir reports of the root each managed listener's certificate comes from changed, since the\nprevious `lanca_served` event (coalesced: at most one a second, plus one when a restore\ncommits). Refetch `GET settings`: `lanca.listeners` holds each listener's state (`current`,\n`other_root`, `none`, `offline`).",
+        "description": "A `lanca_served` event's data (api.md §7): edges' sessions started (a `hello`) or ended, or\ntheir reports of the root each managed listener's certificate comes from changed, since the\nprevious `lanca_served` event (coalesced: at most one a second). Refetch `GET settings`: `lanca.listeners` holds each listener's state (`current`,\n`other_root`, `none`, `offline`).",
         "properties": {
           "edges": {
             "description": "The edges whose reports or sessions changed, at most 64.",
@@ -9732,49 +9455,6 @@
         ],
         "type": "string"
       },
-      "ManualFileExport": {
-        "description": "One manual feed's file.",
-        "properties": {
-          "applied": {
-            "anyOf": [
-              {
-                "$ref": "#/components/schemas/AppliedBlob"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "default": null,
-            "description": "The latest applied run's blob, when it differs from the file (a later save was held or\nrejected): applied on restore while the file stays the feed's file."
-          },
-          "feed": {
-            "type": "string"
-          },
-          "file": {
-            "$ref": "#/components/schemas/B64File",
-            "description": "The file, base64 in chunks."
-          },
-          "saved_at": {
-            "default": null,
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "version": {
-            "default": null,
-            "type": [
-              "string",
-              "null"
-            ]
-          }
-        },
-        "required": [
-          "feed",
-          "file"
-        ],
-        "type": "object"
-      },
       "Match": {
         "description": "One stored match (core.md §6 step 3).",
         "properties": {
@@ -11589,6 +11269,101 @@
         ],
         "type": "string"
       },
+      "Operation": {
+        "description": "One recovery operation (`recovery/state.json`; `GET instance/recovery`).",
+        "properties": {
+          "accepted_at": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "archive_bytes": {
+            "description": "The archive's size.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "backup": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/BackupInfo"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "The backup, once its manifest was read."
+          },
+          "dataset": {
+            "default": null,
+            "description": "The dataset id the recovered instance got.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "error": {
+            "default": null,
+            "description": "Why it was rejected or failed.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "finished_at": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "type": "string"
+          },
+          "installed_at": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "phase": {
+            "$ref": "#/components/schemas/Phase"
+          },
+          "previous_kept_until": {
+            "default": null,
+            "description": "Until when the state it replaced is kept (`recovery/previous/<id>`), once completed.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "received_at": {
+            "description": "When the archive was received.",
+            "type": "string"
+          },
+          "source": {
+            "description": "`upload` (the UI API) or `cli` (`picket-core recover`).",
+            "type": "string"
+          },
+          "updated_at": {
+            "description": "When the phase last changed.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "phase",
+          "source",
+          "archive_bytes",
+          "received_at",
+          "updated_at"
+        ],
+        "type": "object"
+      },
       "Outcome": {
         "description": "What a change produced.",
         "properties": {
@@ -12086,6 +11861,51 @@
           "regate_queued"
         ],
         "type": "object"
+      },
+      "Phase": {
+        "description": "Where a recovery operation stands (decision record 0240).",
+        "oneOf": [
+          {
+            "const": "validating",
+            "description": "The archive is stored; its validation runs (again after a restart).",
+            "type": "string"
+          },
+          {
+            "const": "rejected",
+            "description": "The archive was refused; nothing changed. Final.",
+            "type": "string"
+          },
+          {
+            "const": "accepted",
+            "description": "The candidate passed every check; core restarts to install it.",
+            "type": "string"
+          },
+          {
+            "const": "installing",
+            "description": "Being installed, at start (only seen in `state.json`: core serves nothing meanwhile).",
+            "type": "string"
+          },
+          {
+            "const": "starting",
+            "description": "Installed; the first start with it hasn't confirmed yet.",
+            "type": "string"
+          },
+          {
+            "const": "completed",
+            "description": "Core started with the recovered instance. Final.",
+            "type": "string"
+          },
+          {
+            "const": "rolling_back",
+            "description": "The recovered instance didn't start, and is being swapped back for the parked one.",
+            "type": "string"
+          },
+          {
+            "const": "failed",
+            "description": "Rolled back: core runs the state it had before, with the error that stopped the recovery.\nFinal.",
+            "type": "string"
+          }
+        ]
       },
       "PlainAction": {
         "description": "`keep`, `disable` or `delete`.",
@@ -14587,6 +14407,43 @@
         ],
         "type": "object"
       },
+      "RecoveryView": {
+        "description": "`GET instance/recovery`: the recovery under way, if any, and the last ones.",
+        "properties": {
+          "current": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Operation"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The operation under way (`validating` or `accepted`; the others only last while core\nisn't serving)."
+          },
+          "dataset": {
+            "description": "The dataset this core serves: a new one after each recovery.",
+            "type": "string"
+          },
+          "recent": {
+            "description": "The last operations that ended, newest first: the last 5, and any older one whose parked\nstate is still kept.",
+            "items": {
+              "$ref": "#/components/schemas/Operation"
+            },
+            "type": "array"
+          },
+          "restarting": {
+            "description": "Core is about to restart to install `current`.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "recent",
+          "restarting",
+          "dataset"
+        ],
+        "type": "object"
+      },
       "Redirect": {
         "properties": {
           "interfaces": {
@@ -15182,61 +15039,6 @@
           "all"
         ],
         "type": "string"
-      },
-      "RestoreEvent": {
-        "description": "A `restore` event's data (api.md §7): a config restore committed and core reloaded from it\n(core.md §2). Every open tab refetches what it shows.",
-        "properties": {
-          "at": {
-            "description": "When the restore finished.",
-            "type": "string"
-          },
-          "generation": {
-            "description": "The restore generation: one more with every restore since core started. The restore's own\n`PUT config/export` response carries the same value, so the tab that restored knows its\nevent. This event goes out (after the commit) before that response, so the tab re-reads\nonce, on whichever of the two comes first; and the generation starts again at 0 when core\nrestarts (a tab forgets the generations it knows when this WebSocket reconnects).",
-            "format": "uint64",
-            "minimum": 0,
-            "type": "integer"
-          }
-        },
-        "required": [
-          "at",
-          "generation"
-        ],
-        "type": "object"
-      },
-      "RestoreResult": {
-        "description": "What a restore reports.",
-        "properties": {
-          "generation": {
-            "description": "The restore generation this restore committed (one more with every restore since core\nstarted): the `generation` its `restore` UI event carries (api.md §7), so the tab that\nrestored can tell its own event from another tab's. The event goes out (after the commit)\nbefore this response, so a restoring tab re-reads once, on whichever of the two comes first;\nand the generation starts again at 0 when core restarts, so a tab forgets the generations\nit knows when its UI WebSocket reconnects.",
-            "format": "uint64",
-            "minimum": 0,
-            "type": "integer"
-          },
-          "missing_secrets": {
-            "description": "Secrets the restored configuration names that still have no value: set them under\nSecrets.",
-            "items": {
-              "type": "string"
-            },
-            "type": "array"
-          },
-          "restored": {
-            "type": "boolean"
-          },
-          "warnings": {
-            "description": "What the restore leaves for the admin, one sentence each, at most 50 (the last counts the\nrest): edges whose bundle heads are held until their feeds' first checks, manual feeds\nwhose applied version runs before their saved file, feed providers that check again at\nonce or wait (disabled, or an `sqs` trigger without its AWS keys), lookup providers\nstarting with empty verdict caches, edges this core had that the document doesn't,\nsettings left out or defaulted (a document from another release), and edges' configs\nthat couldn't be rendered after the commit (core keeps trying; the restore is done all\nthe same).",
-            "items": {
-              "type": "string"
-            },
-            "type": "array"
-          }
-        },
-        "required": [
-          "restored",
-          "generation",
-          "missing_secrets",
-          "warnings"
-        ],
-        "type": "object"
       },
       "RetentionSettings": {
         "description": "Retention windows per data class (storage.md §4; default 72 h, feed checks 60 days).",
@@ -16389,24 +16191,6 @@
         "required": [
           "from",
           "bundles"
-        ],
-        "type": "object"
-      },
-      "SecretExport": {
-        "properties": {
-          "name": {
-            "type": "string"
-          },
-          "value": {
-            "description": "Never written by an export; a value set here is stored on restore.",
-            "type": [
-              "string",
-              "null"
-            ]
-          }
-        },
-        "required": [
-          "name"
         ],
         "type": "object"
       },
@@ -17587,7 +17371,7 @@
             "type": "array"
           },
           "version": {
-            "description": "The settings' version: pass it as `base_version` to `PUT settings`, which then refuses\nthe write (409, `settings_changed`) if the settings changed since. It changes with every\nwrite that changes a value, a restore and a LAN CA rotation included.",
+            "description": "The settings' version: pass it as `base_version` to `PUT settings`, which then refuses\nthe write (409, `settings_changed`) if the settings changed since. It changes with every\nwrite that changes a value, a LAN CA rotation included.",
             "type": "string"
           }
         },
@@ -18077,7 +17861,7 @@
         "type": "object"
       },
       "TempAllowEvent": {
-        "description": "A `temp_allow` event's data (api.md §7): temporary allows changed since the previous\n`temp_allow` event (coalesced: at most one a second, plus one when a restore commits). Refetch `GET temp-allows` (and a\ndevice's or profile's `query-summary`).",
+        "description": "A `temp_allow` event's data (api.md §7): temporary allows changed since the previous\n`temp_allow` event (coalesced: at most one a second). Refetch `GET temp-allows` (and a\ndevice's or profile's `query-summary`).",
         "properties": {
           "edges": {
             "description": "The edges whose allows changed, at most 64.",
@@ -18893,7 +18677,7 @@
         "type": "object"
       },
       "UiEventFrame": {
-        "description": "One UI WebSocket frame (api.md §7 `/api/ui/v1/events`): `{type, data}`. `alert`, `feed_run`, `temp_allow`, `dnssec`, `dnssec_queued` and `lanca_served` are coalesced (at most one per type a second, plus one per type when a restore commits, carrying what changed since the previous one, bounded); `lagged` comes before the socket closes for a client too slow to keep up.",
+        "description": "One UI WebSocket frame (api.md §7 `/api/ui/v1/events`): `{type, data}`. `alert`, `feed_run`, `temp_allow`, `dnssec`, `dnssec_queued` and `lanca_served` are coalesced (at most one per type a second, carrying what changed since the previous one, bounded); `lagged` comes before the socket closes for a client too slow to keep up.",
         "oneOf": [
           {
             "properties": {
@@ -18966,22 +18750,6 @@
               },
               "type": {
                 "const": "bundle_version",
-                "type": "string"
-              }
-            },
-            "required": [
-              "type",
-              "data"
-            ],
-            "type": "object"
-          },
-          {
-            "properties": {
-              "data": {
-                "$ref": "#/components/schemas/RestoreEvent"
-              },
-              "type": {
-                "const": "restore",
                 "type": "string"
               }
             },
@@ -22236,97 +22004,6 @@
           }
         },
         "summary": "The change journal, newest first; of one object with entity and entity_id, in a range with from and to",
-        "tags": [
-          "settings"
-        ]
-      }
-    },
-    "/api/ui/v1/config/export": {
-      "get": {
-        "operationId": "exportConfig",
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ExportDocument"
-                }
-              }
-            },
-            "description": "Success"
-          },
-          "401": {
-            "$ref": "#/components/responses/Unauthenticated"
-          },
-          "default": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            },
-            "description": "Error"
-          }
-        },
-        "summary": "Export the configuration: one JSON document (core.md §2); secrets by name only (422 past 1 GiB or a part the restore wouldn't read; 409 while another export runs; 507 without room on the data disk; a download that stalls for 60 s is ended)",
-        "tags": [
-          "settings"
-        ]
-      },
-      "put": {
-        "operationId": "restoreConfig",
-        "parameters": [
-          {
-            "$ref": "#/components/parameters/UiMutationHeader"
-          }
-        ],
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/ExportDocument"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/RestoreResult"
-                }
-              }
-            },
-            "description": "Success"
-          },
-          "401": {
-            "$ref": "#/components/responses/Unauthenticated"
-          },
-          "default": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            },
-            "description": "Error"
-          }
-        },
-        "security": [
-          {
-            "session": [],
-            "ui": []
-          },
-          {
-            "sessionPlain": [],
-            "ui": []
-          }
-        ],
-        "summary": "Restore an export: replaces all current data (422 for a malformed document, a bad reference or other lanca.zones; 413 past 1 GiB; 408 when the upload stalls for 60 s; 409 while another restore runs; 507 without room on the data disk). The response's generation is the one the restore's `restore` UI event carries",
         "tags": [
           "settings"
         ]
@@ -27208,6 +26885,211 @@
         "summary": "Core's identity fingerprint and LAN CA",
         "tags": [
           "system"
+        ]
+      }
+    },
+    "/api/ui/v1/instance/backup": {
+      "get": {
+        "operationId": "downloadBackup",
+        "responses": {
+          "200": {
+            "content": {
+              "application/octet-stream": {
+                "schema": {
+                  "$ref": "#/components/schemas/BackupFile"
+                }
+              },
+              "application/zstd": {
+                "schema": {
+                  "$ref": "#/components/schemas/BackupFile"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Another backup is being downloaded (`busy`)."
+          },
+          "507": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The data disk has too little free space for the backup's snapshot."
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "summary": "A backup of the instance (decision record 0240): a .tar.zst archive of a snapshot of core.db and the files it names, with core's identity, the LAN CA and secrets.key, streamed as it is written. It holds key material: keep it as private as the data directory. 409 while another backup is downloaded; 507 without room on the data disk for the snapshot; a download that takes no data for 60 s is ended and fails",
+        "tags": [
+          "settings"
+        ]
+      }
+    },
+    "/api/ui/v1/instance/recovery": {
+      "get": {
+        "operationId": "getRecovery",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RecoveryView"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "summary": "The instance recovery under way, if any, and the last ones (decision record 0240)",
+        "tags": [
+          "settings"
+        ]
+      },
+      "post": {
+        "operationId": "startRecovery",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/UiMutationHeader"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/octet-stream": {
+              "schema": {
+                "$ref": "#/components/schemas/BackupFile"
+              }
+            },
+            "application/zstd": {
+              "schema": {
+                "$ref": "#/components/schemas/BackupFile"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Operation"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "408": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The upload sent nothing for 60 s."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Another upload or recovery runs (`busy`, `recovery_running`)."
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The file is larger than a backup this release recovers."
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Another media type than application/zstd or application/octet-stream."
+          },
+          "507": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The data disk has too little free space for the file."
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "security": [
+          {
+            "session": [],
+            "ui": []
+          },
+          {
+            "sessionPlain": [],
+            "ui": []
+          }
+        ],
+        "summary": "Recover the instance from a backup (decision record 0240): the file is stored and validated in the background; once accepted, core restarts, installs it, and keeps the state it replaced for 7 days. Answered once the file is stored (202), with the operation to follow in GET instance/recovery. 409 while another upload or recovery runs; 413 past the bound; 408 when the upload stalls for 60 s; 415 for another media type; 507 without room on the data disk",
+        "tags": [
+          "settings"
         ]
       }
     },

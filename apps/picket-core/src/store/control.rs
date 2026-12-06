@@ -629,7 +629,7 @@ pub struct Placed {
     path: PathBuf,
     kept: bool,
     /// The store's directory held no file before this one: it goes with the file when the
-    /// file is not kept (a store a restore removed while a merge of it was in flight).
+    /// file is not kept (a store removed while a merge of it was in flight).
     alone: bool,
 }
 
@@ -942,7 +942,7 @@ pub(crate) mod tests {
             write(reg.fs(), &path.to_string_lossy(), vec![name(1, "a.example", 4)]);
             Temp::at(reg.fs(), path)
         };
-        // Store 7 has no directory (a restore removed it under a merge in flight): the file
+        // Store 7 has no directory (removed under a merge in flight): the file
         // placed there makes it again, and it goes with the file.
         let placed = place(&reg, staged("t1"), 7, "10-m.seg").unwrap();
         assert_eq!(fs.list(&reg.feeds_root()).unwrap(), ["7"]);

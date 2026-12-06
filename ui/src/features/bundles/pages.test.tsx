@@ -63,12 +63,12 @@ describe("a bundle's page", () => {
 
   it("keeps a refused Build now on the page with core's reason", async () => {
     const user = userEvent.setup();
-    core([{ method: "POST", path: "/bundles/block-common/build", body: () => reply(409, { error: { code: "busy", message: "a restore is running" } }) }]);
+    core([{ method: "POST", path: "/bundles/block-common/build", body: () => reply(409, { error: { code: "busy", message: "another build is running" } }) }]);
     renderApp("/bundles/block-common");
     await user.click(await screen.findByRole("button", { name: /Build now/ }, T));
     const refusal = await screen.findByRole("alert", undefined, T);
     expect(refusal).toHaveTextContent("The build was not started.");
-    expect(refusal).toHaveTextContent("a restore is running");
+    expect(refusal).toHaveTextContent("another build is running");
     await user.click(within(refusal).getByRole("button", { name: "Dismiss" }));
     expect(screen.queryByText("The build was not started.")).toBeNull();
   });

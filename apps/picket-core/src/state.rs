@@ -23,7 +23,7 @@ use crate::settings::Settings;
 #[derive(Clone, Debug, Serialize)]
 pub struct UiEvent {
     /// `alert`, `edge_status`, `job` (`web::events::JobEvent`), `feed_run`, `bundle_version`,
-    /// `restore`, `temp_allow`, `dnssec`, `dnssec_queued`, `lanca`, `lanca_served`
+    /// `temp_allow`, `dnssec`, `dnssec_queued`, `lanca`, `lanca_served`
     /// (`web::events::FRAME_TYPES` names each one's data).
     #[serde(rename = "type")]
     pub kind: String,
@@ -78,9 +78,8 @@ impl UiEvents {
         self.tx.subscribe()
     }
 
-    /// Sends every coalesced event waiting, now (`web::events` module docs: on the core.db writer
-    /// right after a config restore commits, so what changed before the restore goes out before
-    /// its `restore` event and nothing from before it joins a later event; core.md §2).
+    /// Sends every coalesced event waiting, now, instead of at the forwarder's next gap (tests).
+    #[doc(hidden)]
     pub fn flush_coalesced(&self) {
         self.coalesced.send_waiting(self);
     }
@@ -139,9 +138,9 @@ pub struct AppState {
     pub dnssec: Arc<crate::dnssec::Dnssec>,
     /// The browser extension builds in the package (core.md §12).
     pub browser_extension: Arc<crate::web::browser_extension::Builds>,
-    /// The config restore's generation: work that began before a restore never commits after
-    /// it (core.md §2).
-    pub restore: Arc<crate::config::export::RestoreGate>,
+    /// Instance backups and recovery: the planned restart, the dataset id (decision record
+    /// 0240).
+    pub recovery: Arc<crate::recovery::Runtime>,
     pub shutdown: CancellationToken,
 }
 

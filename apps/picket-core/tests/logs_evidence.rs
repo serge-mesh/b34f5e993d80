@@ -96,8 +96,7 @@ async fn live(s: &Setup, cap: Option<std::sync::Arc<Capture>>, recs: Vec<Rec>) -
 }
 
 async fn backfill(s: &Setup, id: i64) {
-    let g = s.c.state.restore.generation();
-    evidence::run_backfill(&s.c.state, g, id).await.unwrap();
+    evidence::run_backfill(&s.c.state, id).await.unwrap();
 }
 
 async fn evidence_of(s: &Setup, id: i64) -> Value {
@@ -247,8 +246,7 @@ async fn an_interrupted_backfill_resumes_and_counts_once() {
         .await;
     assert!(todo.contains(&hour_key(&hour_start(&older))), "{todo}");
     // One step (the older partition), then a stop.
-    let g = s.c.state.restore.generation();
-    let step = evidence::backfill_step(&s.c.state, g, id).await.unwrap();
+    let step = evidence::backfill_step(&s.c.state, id).await.unwrap();
     assert_eq!(step, evidence::Step::More);
     let ev = evidence_of(&s, id).await;
     assert_eq!(ev["counts"]["client"]["tablet"], 8, "{ev}");

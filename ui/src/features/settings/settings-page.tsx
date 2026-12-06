@@ -1,5 +1,5 @@
 // Settings of Picket itself (DESIGN §11 area 5). The tabs with settings share one draft and one
-// save; Password and Backup and restore act on their own and sit apart from them. Every setting
+// save; Password and Backup and recovery act on their own and sit apart from them. Every setting
 // says what it does, where its value comes from and when a change takes effect.
 import * as React from "react";
 import { Link, Navigate, useNavigate, useSearch } from "@tanstack/react-router";
@@ -220,8 +220,8 @@ function SettingsBody({ settings, tab }: { settings: ReturnType<typeof useSettin
       <div role="tabpanel" id={`tabpanel-${tab}`} aria-labelledby={`tab-${tab}`} tabIndex={0} className="outline-none" onClickCapture={onProblemLink} onSubmitCapture={onSubmit}>
         {tab === "identity" && <IdentityTab view={view} />}
         {tab === "password" && <PasswordTab />}
-        {/* Without the settings, the tabs that do not need them still work: a restore is the way
-            back from a configuration core cannot serve. What it could not compare, it says. */}
+        {/* Without the settings, the tabs that do not need them still work: a recovery is the way
+            back from a configuration core cannot serve. */}
         {tab === "export" && !view && !settings.isPending && <ErrorState error={settings.error} onRetry={() => void settings.refetch()} />}
         {tab === "export" && <BackupTab draftDirty={api.form.dirty} />}
         {!view && tab !== "identity" && tab !== "password" && tab !== "export" && (settings.isPending ? <Skeleton className="h-64 w-full" aria-label="Loading" /> : <ErrorState error={settings.error} onRetry={() => void settings.refetch()} />)}

@@ -1,19 +1,14 @@
-//! `feed_stale` and the feed side of a restore (build-and-test.md §5 "Scheduler", "Config
-//! export"; feed-scheduling.md §3, §6, §8): a `github` feed's warm-start history with a gap cut
-//! in raises `feed_stale` on its first check, the unmodified history doesn't; a restored feed
-//! fakes no change when its server sends the same bytes under another ETag, stays stale, and
-//! records a real change.
+//! `feed_stale` (build-and-test.md §5 "Scheduler"; feed-scheduling.md §3, §6, §8): a `github`
+//! feed's warm-start history with a gap cut in raises `feed_stale` on its first check, the
+//! unmodified history doesn't.
 
 use crate::common;
 
-use std::sync::{Arc, Mutex};
-
 use common::Core;
-use common::feeds::{check_provider, ui, wait_until};
+use common::feeds::{ui, wait_until};
 use common::github::{self, commit};
 use jiff::Timestamp;
-use picket_core::feeds::schedule::learner::Obs;
-use picket_core::modules::download::testkit::{Reply, Seen, TestServer};
+use picket_core::modules::download::testkit::TestServer;
 use reqwest::{Method, StatusCode};
 use serde_json::json;
 
@@ -159,174 +154,6 @@ async fn a_history_with_a_gap_raises_feed_stale_and_the_unmodified_one_doesnt() 
             assert_eq!(state, None, "the unmodified history isn't stale");
         }
     }
-}
-
-/// A daily learner frozen at a change `quiet_days` ago, as a staleness reference.
-fn daily_reference(quiet_days: f64) -> String {
-    let day = 86_400.0;
-    let now = picket_core::feeds::schedule::to_secs(Timestamp::now());
-    let start = now - (quiet_days + 30.0) * day;
-    let mut l = picket_core::feeds::Learner::new();
-    let mut t = start;
-    let mut last = start;
-    while t < now - quiet_days * day {
-        t += 900.0;
-        let exact = if t - last >= day {
-            last = t - 1.0;
-            vec![t - 1.0]
-        } else {
-            vec![]
-        };
-        l.observe(
-            &Obs {
-                t,
-                exact,
-                interval: false,
-                history: false,
-            },
-            false,
-        );
-    }
-    l.refit(t);
-    picket_core::feeds::stale::Reference::new(l.frozen(), last, 30, 60.0, "daily".into()).to_json()
-}
-
-/// core.md §2, feed-scheduling.md §3: a restore clears every feed's `last`, so its next check is
-/// a first check, which records a change only if the bytes differ from its `seen_blake3`. The
-/// same bytes under another ETag fake no change (a stale feed stays stale); new bytes record one
-/// and resolve `feed_stale`.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_restored_feed_fakes_no_change() {
-    let body = Arc::new(Mutex::new(("a.example\n".to_string(), "\"e1\"".to_string())));
-    let b = body.clone();
-    let srv = TestServer::start(&["lists.example"], move |s: &Seen| {
-        let (text, etag) = b.lock().unwrap().clone();
-        if s.header("if-none-match") == Some(etag.as_str()) {
-            return Reply::status(304);
-        }
-        Reply::ok(text).header("etag", &etag)
-    })
-    .await;
-    let c = core_with(&srv).await;
-    let r = ui(&c, Method::POST, "/feed-providers")
-        .json(&json!({"id": "p", "name": "P", "module": "http", "config": {"url": "https://lists.example/l.txt"},
-                      "files": [{"match": "response", "feed": {"format": "plain"}}]}))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(r.status(), StatusCode::CREATED);
-    wait_until("the first run", || async {
-        q_i64(
-            &c,
-            "SELECT count(*) FROM feed_runs WHERE feed_id = 'p' AND status = 'accepted'",
-        )
-        .await
-            >= 1
-            && !c.state.feeds.is_busy("p")
-            && !c.state.feeds.is_checking("p")
-    })
-    .await;
-    assert_eq!(
-        q_i64(
-            &c,
-            "SELECT count(*) FROM feed_state WHERE feed_id = 'p' AND seen_blake3 IS NOT NULL"
-        )
-        .await,
-        1
-    );
-    // Quiet for 6 days by its frozen reference; the export taken now carries it.
-    let reference = daily_reference(6.0);
-    c.state
-        .db
-        .write(move |db| {
-            db.execute(
-                "UPDATE feed_state SET stale_ref_json = ?1 WHERE feed_id = 'p'",
-                [reference],
-            )?;
-            Ok::<_, anyhow::Error>(())
-        })
-        .await
-        .unwrap();
-    let (side, checks) = c
-        .state
-        .db
-        .read(|db| {
-            let side = picket_core::feeds::restore::export(db)?;
-            let mut checks = Vec::new();
-            picket_core::feeds::restore::export_checks(db, |part| {
-                checks.push(part);
-                Ok(())
-            })?;
-            Ok::<_, anyhow::Error>((side, checks))
-        })
-        .await
-        .unwrap();
-    assert!(
-        side.feeds
-            .iter()
-            .any(|f| f.feed == "p" && f.seen_blake3.is_some() && f.stale_ref.is_some()),
-        "{side:?}"
-    );
-    // The restore's feed side: `last` cleared, the history and the reference back.
-    let changes = q_i64(&c, "SELECT count(*) FROM feed_changes WHERE feed_id = 'p'").await;
-    c.state
-        .config
-        .change(move |tx| {
-            tx.execute("DELETE FROM feed_changes", [])?;
-            tx.execute("DELETE FROM feed_checks", [])?;
-            tx.execute("DELETE FROM feed_provider_checks", [])?;
-            picket_core::feeds::restore::restore_in(tx, &side.feeds, &side.providers)?;
-            for part in &checks {
-                picket_core::feeds::restore::restore_check_in(tx, part)?;
-            }
-            Ok(())
-        })
-        .await
-        .unwrap();
-    assert_eq!(
-        q_i64(&c, "SELECT count(*) FROM feed_state WHERE feed_id = 'p' AND last_json IS NULL AND stale_ref_json IS NOT NULL").await,
-        1
-    );
-    assert_eq!(
-        q_i64(&c, "SELECT count(*) FROM feed_changes WHERE feed_id = 'p'").await,
-        changes,
-        "the history is back"
-    );
-    // The same bytes under another ETag: a first check without a change; the feed is stale.
-    body.lock().unwrap().1 = "\"e2\"".into();
-    wait_until("the provider to be free", || async {
-        !c.state.feeds.is_checking("p")
-    })
-    .await;
-    let checks = q_i64(&c, "SELECT count(*) FROM feed_checks WHERE feed_id = 'p'").await;
-    check_provider(&c, "p").await;
-    wait_until("the check", || async {
-        q_i64(&c, "SELECT count(*) FROM feed_checks WHERE feed_id = 'p'").await > checks
-            && !c.state.feeds.is_busy("p")
-            && !c.state.feeds.is_checking("p")
-    })
-    .await;
-    assert_eq!(
-        q_i64(&c, "SELECT count(*) FROM feed_changes WHERE feed_id = 'p'").await,
-        changes,
-        "no faked change"
-    );
-    assert_eq!(alert_state(&c, "feed_stale:p").await.as_deref(), Some("open"));
-    // New bytes: a real change, recorded; feed_stale resolves.
-    *body.lock().unwrap() = ("b.example\n".into(), "\"e3\"".into());
-    let checks = q_i64(&c, "SELECT count(*) FROM feed_checks WHERE feed_id = 'p'").await;
-    check_provider(&c, "p").await;
-    wait_until("the change", || async {
-        q_i64(&c, "SELECT count(*) FROM feed_checks WHERE feed_id = 'p'").await > checks
-            && !c.state.feeds.is_busy("p")
-            && !c.state.feeds.is_checking("p")
-    })
-    .await;
-    assert_eq!(
-        q_i64(&c, "SELECT count(*) FROM feed_changes WHERE feed_id = 'p'").await,
-        changes + 1
-    );
-    assert_eq!(alert_state(&c, "feed_stale:p").await.as_deref(), Some("resolved"));
 }
 
 /// The feed's learned schedule as the API shows it: its period and its pattern in words.

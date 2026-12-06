@@ -17,7 +17,7 @@
 //!   time, continuing from step 3 of feeds.md §3; the run's result follows as a `feed_run` event
 //!   (with `version` and `saved_at`). A write returns the file's `version` and `saved_at` (the
 //!   string the run carries as `updated_at`), so the UI matches a save to its run.
-//! - **Lost saves:** at start (and after a restore) core runs each manual feed whose file isn't
+//! - **Lost saves:** at start core runs each manual feed whose file isn't
 //!   its newest run's blob ([`run`]), so a save whose run was lost is still ingested.
 //! - An append adds each line, with a `\n` first if the file doesn't end with one; the result,
 //!   separators included, past the size cap is `413` before anything changes. Each item is one
@@ -139,8 +139,8 @@ pub(crate) async fn check_manual(
     }
 }
 
-/// The run of a manual feed's current file, when no run has read it yet (a save, a start, a
-/// restore; feeds.md §1). The caller marked the feed busy; it is freed unless the run went to
+/// The run of a manual feed's current file, when no run has read it yet (a save or a start;
+/// feeds.md §1). The caller marked the feed busy; it is freed unless the run went to
 /// the heavy lane.
 pub async fn run(state: SharedState, feed: String) {
     match run_inner(&state, &feed).await {
@@ -175,33 +175,6 @@ async fn run_inner(state: &SharedState, feed: &str) -> anyhow::Result<bool> {
             ))
         })
         .await?;
-    // A restored applied blob runs before the saved file (core.md §2), retried itself when the
-    // heavy queue refused its run (README §2 Restarts).
-    match crate::config::export::applied_next(state, feed).await? {
-        crate::config::export::AppliedNext::None => {}
-        crate::config::export::AppliedNext::Wait(at) => {
-            state.feeds.retry_manual(feed, at);
-            return Ok(false);
-        }
-        crate::config::export::AppliedNext::Run(blob, version, updated_at) => {
-            // The saved file runs once this run ends.
-            state.feeds.queue_save(feed);
-            state.feeds.submit(
-                state,
-                feed,
-                Work::Download(DownloadInput {
-                    blob,
-                    version,
-                    updated_at: crate::util::parse_ts(&updated_at).unwrap_or_else(Timestamp::now),
-                    downloaded_at: Timestamp::now(),
-                    state: serde_json::json!({}),
-                    source_gen: sgen,
-                    trigger_cron: false,
-                }),
-            );
-            return Ok(true);
-        }
-    }
     let Some((blob, version, saved_at)) = file else {
         return Ok(false);
     };

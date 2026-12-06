@@ -101,10 +101,23 @@ describe("error mapping", () => {
     expect(e.status).toBe(0);
   });
 
+  it("maps an answer whose body never arrives whole to status 0, and reads a body that isn't JSON as null", async () => {
+    const { fetchMock } = mockApi();
+    const json = { status: 200, headers: { "content-type": "application/json" } };
+    const cut = new ReadableStream({ start: (c) => c.error(new TypeError("terminated")) });
+    fetchMock.mockResolvedValueOnce(new Response(cut, json));
+    const e: unknown = await request("POST", "/instance/recovery").catch((x: unknown) => x);
+    expect(e).toBeInstanceOf(ApiError);
+    if (!(e instanceof ApiError)) return;
+    expect(e.status).toBe(0);
+    fetchMock.mockResolvedValueOnce(new Response("{not json", json));
+    expect(await request("GET", "/identity")).toBeNull();
+  });
+
   it("tells endpoints core doesn't serve yet from real 404s", async () => {
     registerNotBuilt({ endpoints: ["/future-endpoint"], series: ["future_series"] });
     mockApi([
-      { method: "GET", path: "/config/export", status: 501, body: { error: { code: "not_implemented", message: "not implemented yet: config export" } } },
+      { method: "GET", path: "/reports/weekly", status: 501, body: { error: { code: "not_implemented", message: "not implemented yet: weekly reports" } } },
       { method: "GET", path: "/profiles/nope", status: 404, body: { error: { code: "not_found", message: 'no profile "nope"' } } },
       { method: "GET", path: "/metrics", status: 422, body: { error: { code: "invalid", message: 'unknown series "future_series"' } } },
       { method: "GET", path: "/logs", status: 404, body: { error: { code: "not_found", message: "no such UI API endpoint" } } },
@@ -112,7 +125,7 @@ describe("error mapping", () => {
     const notBuilt: unknown = await request("GET", "/future-endpoint").catch((x: unknown) => x);
     // Core 826b4d6 serves logs: its 404 is a real error now, never "not available yet".
     const served: unknown = await request("GET", "/logs").catch((x: unknown) => x);
-    const notImpl: unknown = await request("GET", "/config/export").catch((x: unknown) => x);
+    const notImpl: unknown = await request("GET", "/reports/weekly").catch((x: unknown) => x);
     const missing: unknown = await request("GET", "/profiles/nope").catch((x: unknown) => x);
     const series: unknown = await request("GET", "/metrics", { query: { series: "future_series" } }).catch((x: unknown) => x);
     expect(isNotAvailable(notBuilt)).toBe(true);

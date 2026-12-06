@@ -1,7 +1,8 @@
 // The demo's System area (DESIGN §10, area 5): what Overview, Status, Settings, Secrets, History
 // and the password form read and save, in core's shapes. Settings are kept per stored key the way
 // core keeps them; secrets can be stored and deleted, and a delete is refused while a provider
-// names the secret; an export can be downloaded and restored; the password can be changed.
+// names the secret; the password can be changed. A backup and a recovery are refused: the demo
+// has no instance to back up, and a recovery would replace its data and restart core.
 // Charts of core's own resources get plausible values, so limits and headroom have something to
 // show. Nothing here pretends a change it does not make: what it cannot do is refused.
 import type { components } from "../src/api/schema";
@@ -87,8 +88,6 @@ interface SystemState {
   /** The captured settings, for a key that is reset. */
   fresh: Rec;
   secrets: { name: string; has_value: boolean }[];
-  /** Restores so far: the generation core's answer and event carry. */
-  restores: number;
 }
 
 const states = new WeakMap<DemoState, SystemState>();
@@ -101,7 +100,6 @@ function system(s: DemoState): SystemState {
       fresh,
       settings: structuredClone(fresh),
       secrets: DEMO_SECRETS.map((name) => ({ name, has_value: name !== "quad9_key" })),
-      restores: 0,
     };
     states.set(s, st);
   }
@@ -110,7 +108,7 @@ function system(s: DemoState): SystemState {
 
 /**
  * The demo's stored secrets: enough (52) that the secret picker shows the many-secrets case, one
- * without a value (`quad9_key`, as after a restore). The GitHub provider uses `github_token`.
+ * without a value (`quad9_key`). The GitHub provider uses `github_token`.
  */
 export const DEMO_SECRETS = [
   "github_token",
@@ -144,30 +142,6 @@ function applyPatch(st: SystemState, patch: Rec) {
     for (const [field, value] of Object.entries(v as Rec)) now[field] = value === null ? structuredClone((st.fresh[section] as Rec | undefined)?.[field]) : value;
     st.settings[section] = now;
   }
-}
-
-/**
- * The settings as an export holds them (config/export.rs `Configuration.settings`): one entry per
- * stored key, named by its dotted path (`web.port`), a key core stores whole under its own name.
- */
-function flatSettings(settings: Rec): Rec {
-  const out: Rec = {};
-  for (const [section, v] of Object.entries(settings)) {
-    if (WHOLE.has(section) || v === null || typeof v !== "object" || Array.isArray(v)) out[section] = v;
-    else for (const [field, value] of Object.entries(v as Rec)) out[`${section}.${field}`] = value;
-  }
-  return out;
-}
-
-/** The nested settings an export's entries make, on top of the defaults (a key left out has its default). */
-function nestedSettings(flat: Rec, defaults: Rec): Rec {
-  const out = structuredClone(defaults);
-  for (const [key, value] of Object.entries(flat)) {
-    const dot = key.indexOf(".");
-    if (dot < 0) out[key] = value;
-    else out[key.slice(0, dot)] = { ...((out[key.slice(0, dot)] as Rec | undefined) ?? {}), [key.slice(dot + 1)]: value };
-  }
-  return out;
 }
 
 /** What core refuses of a settings patch, as far as the demo checks: a port out of range. */
@@ -309,12 +283,12 @@ export function withSystem(inner: Inner): Inner {
       }
       if (path === "/jobs") return ok({ light_depth: 2, light_dropped: 0, heavy_depth: 1, heavy_dropped: 0, heavy_completed: 214, heavy_failed: 1, heavy_running: `${RUNNING_JOB.kind}:${RUNNING_JOB.target}` });
       if (path === "/dnssec/queue") return ok({ items: [], depth: 6, crosscheck_depth: 0, crosscheck_items: [] });
-      if (path === "/config/export") {
-        const captured = s.fixtures["GET /config/export"] as { configuration: Rec } & Rec;
-        // The LAN CA's zones are a setting too; the demo's LAN CA keeps them (demo/network.ts).
-        const view = settingsView().body as { settings?: Rec } | undefined;
-        return ok({ ...captured, exported_at: iso(now), configuration: { ...captured.configuration, settings: flatSettings({ ...st.settings, lanca: view?.settings?.lanca ?? st.settings.lanca }), secrets: st.secrets.map((x) => ({ name: x.name })) } });
+      // No recovery ever ran here (decision record 0240); a backup is refused.
+      if (path === "/instance/recovery") {
+        const dataset = (s.fixtures["/identity"] as { dataset?: string } | undefined)?.dataset ?? "d-0000000000000001";
+        return ok({ current: null, recent: [], restarting: false, dataset });
       }
+      if (path === "/instance/backup") return refuse(403, "forbidden", "the demo has no instance to back up");
       if (path === "/settings") return settingsView();
       const a = inner(s, method, rawPath, q, body, now);
       if (a.status !== 200) return a;
@@ -367,15 +341,8 @@ export function withSystem(inner: Inner): Inner {
       }
     }
 
-    if (method === "PUT" && path === "/config/export") {
-      const doc = body as { format_version?: unknown; configuration?: { settings?: Rec; secrets?: { name: string; value?: string }[] } } | undefined;
-      if (!doc || typeof doc !== "object" || (doc.format_version !== 1 && doc.format_version !== 2) || !doc.configuration) return refuse(422, "invalid", "the document is not a config export this core reads (format_version 1 or 2)");
-      // What the demo restores: the settings and the secrets' names. The rest of its data stays seeded.
-      // A name with a value takes it; one without keeps its stored value; no other stored value survives.
-      st.secrets = (doc.configuration.secrets ?? []).map((x) => ({ name: x.name, has_value: typeof x.value === "string" || st.secrets.some((y) => y.name === x.name && y.has_value) }));
-      if (doc.configuration.settings) st.settings = nestedSettings(structuredClone(doc.configuration.settings), st.fresh);
-      st.restores += 1;
-      return ok({ restored: true, generation: st.restores, missing_secrets: st.secrets.filter((x) => !x.has_value).map((x) => x.name), warnings: ["The demo restored the settings and the secrets' names only; its other data stays as seeded."] });
+    if (method === "POST" && path === "/instance/recovery") {
+      return refuse(403, "forbidden", "the demo doesn't recover an instance: a recovery replaces core's data and restarts it");
     }
 
     if (method === "POST" && path === "/account/password") {
@@ -392,7 +359,7 @@ export function withSystem(inner: Inner): Inner {
 
 /**
  * The settings' `version` as core gives one (A-50): it changes with every write that changes a
- * value, a LAN CA rotation and a restore included. A write that names another version as its
+ * value, a LAN CA rotation included. A write that names another version as its
  * base (`?base_version=`) is refused with `409 settings_changed` and changes nothing. Wraps the
  * whole demo, so every part's settings count.
  */

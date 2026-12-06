@@ -107,8 +107,9 @@ export type TempAllowView = S["TempAllowView"];
 export type BrowserExtensionBuild = S["BrowserExtensionBuild"];
 export type DnssecQueue = S["DnssecQueue"];
 export type DnssecResult = S["DnssecResult"];
-export type ExportDocument = S["ExportDocument"];
-export type RestoreResult = S["RestoreResult"];
+// Instance backup and recovery (decision record 0240).
+export type RecoveryOperation = S["Operation"];
+export type RecoveryView = S["RecoveryView"];
 // Core 720be97: allow states, typed evidence copies, the LAN CA's view and the UI event frames.
 export type AllowView = S["AllowView"];
 export type AllowState = S["AllowState"];
@@ -120,7 +121,6 @@ export type ListenerCertState = S["ListenerCertState"];
 export type UiEventFrame = S["UiEventFrame"];
 export type TempAllowEvent = S["TempAllowEvent"];
 export type DnssecEvent = S["DnssecEvent"];
-export type RestoreEvent = S["RestoreEvent"];
 // Core 07acc1c: the typed `lanca` event naming the root a rotation replaced, and the
 // `lanca_served` and `dnssec_queued` events.
 export type LancaEvent = S["LancaEvent"];

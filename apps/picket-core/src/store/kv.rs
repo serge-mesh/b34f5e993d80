@@ -585,7 +585,7 @@ pub struct KvFile {
     cache: Mutex<Vec<(usize, Arc<Block>)>>,
     /// Set once a publication replaced the file: it is unlinked with its last reader.
     doomed: AtomicBool,
-    /// Set when the whole key set went (its bundle retired, or a restore): its directory goes
+    /// Set when the whole key set went (its bundle retired): its directory goes
     /// with its last file.
     doomed_dir: AtomicBool,
 }

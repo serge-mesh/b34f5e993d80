@@ -142,6 +142,12 @@ impl Runtime {
         self.fail.lock().is_ok_and(|g| *g == Some(step))
     }
 
+    /// Holds the rotation lock: no rotation commits or moves its files meanwhile (an instance
+    /// backup's snapshot, decision record 0240).
+    pub async fn hold(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.lock.lock().await
+    }
+
     /// The managed web certificate's lock (above). Blocking: taken on blocking threads only.
     pub fn web_cert_lock(&self) -> MutexGuard<'_, ()> {
         self.web_cert.lock().unwrap_or_else(|p| p.into_inner())
@@ -169,17 +175,6 @@ fn current_fingerprint(conn: &Connection) -> Result<Option<String>> {
     Ok(conn
         .query_row("SELECT fingerprint FROM lanca_roots", [], |r| r.get(0))
         .optional()?)
-}
-
-/// The zones of the root `core.db` names as current (the restore checks a document against them
-/// inside its transaction, core.md §2). None before the first start.
-pub fn current_zones(conn: &Connection) -> Result<Option<Vec<String>>> {
-    Ok(conn
-        .query_row("SELECT zones_json FROM lanca_roots", [], |r| {
-            r.get::<_, String>(0)
-        })
-        .optional()?
-        .map(|z| serde_json::from_str(&z).unwrap_or_default()))
 }
 
 /// What an assigned managed listener serves, as its edge reports it now (module docs, Listener

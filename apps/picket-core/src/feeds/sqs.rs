@@ -813,6 +813,13 @@ async fn poll(
     let Some(client) = client::client(&state, Arc::clone(&owner), region) else {
         return false;
     };
+    // Nothing is taken from the queue while a recovered instance's first start is unconfirmed:
+    // a rollback would lose what was recorded, and the queue can't send it again (decision
+    // record 0240).
+    tokio::select! {
+        () = state.recovery.wait_confirmed() => {}
+        () = cancel.cancelled() => return false,
+    }
     let mut failures = 0u32;
     let mut pending = Pending::default();
     let mut revision = *route.borrow_and_update();

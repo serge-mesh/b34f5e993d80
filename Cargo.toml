@@ -174,6 +174,7 @@ base64 = "0.23"
 hex = "0.4"
 rand = "0.10"
 tar = { version = "0.4.46", default-features = false }
+ruzstd = { version = "0.9.1", default-features = false, features = ["std", "hash"] }
 url = "2.5.9"
 percent-encoding = "2.3"
 smallvec = "1.16"

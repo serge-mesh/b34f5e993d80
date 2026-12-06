@@ -4,7 +4,7 @@
 //! reaches its DoH listener once it has (#160: core trusts the current root alone and keeps no
 //! previous root; an offline edge never holds a rotation up and re-issues from the latest root when
 //! it reconnects; each listener shows what its edge reports); a stop at any step is recovered at
-//! start; a refused request changes nothing; a restore with other zones points to rotating first.
+//! start; a refused request changes nothing.
 
 use crate::common;
 
@@ -863,28 +863,6 @@ async fn a_stop_at_each_step_of_a_rotation_is_recovered_at_start() {
     }
 }
 
-/// core.md §2: a document whose `lanca.zones` differ is refused before anything changes, and the
-/// message says to rotate first.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_restore_with_other_zones_points_to_rotating_first() {
-    let c = common::start_core(Some(json!({"web": {"tls": "off"}}))).await;
-    let r = ui(&c, Method::GET, "/config/export").send().await.unwrap();
-    assert_eq!(r.status(), StatusCode::OK);
-    let mut doc: Value = r.json().await.unwrap();
-    doc["configuration"]["settings"]["lanca.zones"] = json!(["lan.example"]);
-    let r = ui(&c, Method::PUT, "/config/export")
-        .json(&doc)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(r.status(), StatusCode::UNPROCESSABLE_ENTITY);
-    let body = r.text().await.unwrap();
-    assert!(
-        body.contains("lan.example") && body.contains("change lanca.zones") && body.contains("rotation"),
-        "{body}"
-    );
-}
-
 // ---------------------------------------------------------------------------------------------
 // Review round 1
 
@@ -1408,26 +1386,6 @@ async fn concurrent_web_certificate_refreshes_issue_once_and_keep_one_pair() {
             "round {round}: the served certificate is the stored one"
         );
     }
-}
-
-/// R5 (core.md §2): the document's `lanca.zones` are compared as a set, as everywhere else, so
-/// the same zones in another order restore.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_restore_with_the_same_zones_in_another_order_passes() {
-    let c = common::start_core(Some(json!({"web": {"tls": "off"}}))).await;
-    let (status, body) = rotate(&c, json!({"lanca": {"zones": ["home.arpa", "lan.example"]}})).await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-    let r = ui(&c, Method::GET, "/config/export").send().await.unwrap();
-    let mut doc: Value = r.json().await.unwrap();
-    doc["configuration"]["settings"]["lanca.zones"] = json!(["lan.example", "home.arpa"]);
-    let r = ui(&c, Method::PUT, "/config/export")
-        .json(&doc)
-        .send()
-        .await
-        .unwrap();
-    let status = r.status();
-    let text = r.text().await.unwrap();
-    assert_eq!(status, StatusCode::OK, "{text}");
 }
 
 /// R3 (README §2 Clocks; module docs of `lanca::rotation`, steps 1–2): the clock is checked again

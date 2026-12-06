@@ -7,7 +7,10 @@ import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigge
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { AttentionList } from "@/components/patterns/attention";
-import { useEventStream, type ConnectionState } from "@/api/events";
+import { ErrorState } from "@/components/patterns/states";
+import { useQueryClient } from "@tanstack/react-query";
+import { resync, useEventStream, type ConnectionState } from "@/api/events";
+import { notePageDataset } from "@/api/dataset";
 import { useIdentity, useOpenAlerts } from "@/api/queries";
 import { busiestAreaSearch } from "@/features/alerts/search";
 import { useAttention, type Attention } from "@/features/attention/attention";
@@ -217,6 +220,55 @@ function useCoreUpdate(version: string | undefined): { from: string; to: string 
   return loadedWith === version ? null : { from: loadedWith, to: version };
 }
 
+/**
+ * Reads the page made before it knew its dataset, after core's identity failed, may be of another
+ * one (an instance recovery meanwhile, decision record 0240): once the dataset is known they are
+ * all read again, and the page takes input only when every one it shows was read again (`failed`
+ * with Retry otherwise).
+ */
+function useReadAgainOnceKnown(known: boolean, identityFailed: boolean) {
+  const qc = useQueryClient();
+  const [state, setState] = React.useState<"idle" | "owed" | "reading" | "failed">("idle");
+  // Set while rendering, so the render that first knows the dataset already takes no input.
+  if (identityFailed && !known && state === "idle") setState("owed");
+  const readAgain = React.useCallback(async () => {
+    await qc.invalidateQueries();
+    const failed = qc
+      .getQueryCache()
+      .getAll()
+      .some((q) => q.getObserversCount() > 0 && q.state.status === "error");
+    return failed ? "failed" : "idle";
+  }, [qc]);
+  React.useEffect(() => {
+    if (known && state === "owed") void readAgain().then(setState);
+  }, [known, state, readAgain]);
+  const retry = React.useCallback(() => {
+    setState("reading");
+    void readAgain().then(setState);
+  }, [readAgain]);
+  return { blocked: state !== "idle", failed: state === "failed", retry };
+}
+
+/**
+ * True once core serves another dataset than this page read (decision record 0240: an instance
+ * recovery replaced core's data and restarted it). Core's identity is read again each time the
+ * event socket opens, so a tab that was closed or offline during the recovery sees it on
+ * reconnect. Everything the page read is read again at once and an open manual-feed editor reads
+ * its file again (`resync`, as replaced). The page's changes still carry the dataset it loaded
+ * with (api/http.ts), so core refuses them until it is reloaded: a draft made from the replaced
+ * data stays in its form but can't overwrite what the recovery brought back.
+ */
+function useDatasetReplaced(dataset: string | undefined): { known: boolean; replaced: boolean } {
+  const qc = useQueryClient();
+  const loadedWith = notePageDataset(dataset);
+  const replaced = loadedWith !== null && dataset !== undefined && dataset !== loadedWith;
+  React.useEffect(() => {
+    // Each dataset that replaced the page's: a second recovery while it stays open reads again.
+    if (replaced) resync(qc, true);
+  }, [replaced, dataset, qc]);
+  return { known: loadedWith !== null, replaced };
+}
+
 export function AppShell({ children }: { children?: React.ReactNode }) {
   const [open, setOpen] = React.useState(false);
   const signedIn = useSessionState() === "ok";
@@ -224,6 +276,8 @@ export function AppShell({ children }: { children?: React.ReactNode }) {
   const live = useEventStream(signedIn);
   const identity = useIdentity();
   const update = useCoreUpdate(identity.data?.version);
+  const { known, replaced } = useDatasetReplaced(identity.data?.dataset);
+  const reread = useReadAgainOnceKnown(known, identity.isError);
   const attention = useAttention();
   return (
     <div className="flex min-h-screen">
@@ -279,6 +333,19 @@ export function AppShell({ children }: { children?: React.ReactNode }) {
             </Button>
           </div>
         )}
+        {replaced && (
+          // Persistent, and never a reload by itself: the page may hold drafts, which core now refuses.
+          <div role="alert" data-slot="dataset-replaced" className="flex flex-wrap items-center gap-2 border-b border-attention/50 bg-attention-surface px-5 py-2 text-body">
+            <TriangleAlertIcon className="size-4 shrink-0 text-attention-foreground" aria-hidden />
+            <span>
+              This instance was recovered from a backup, which replaced the data this page had read. What it shows now is read again;
+              changes made from the earlier data are refused. Reload before changing anything.
+            </span>
+            <Button size="sm" variant="outline" className="ml-auto" onClick={() => page.reload()}>
+              Reload
+            </Button>
+          </div>
+        )}
         {identity.data?.plain_http && (
           <div role="alert" className="flex items-center gap-2 border-b border-attention/50 bg-attention-surface px-5 py-2 text-body">
             <TriangleAlertIcon className="size-4 shrink-0 text-attention-foreground" aria-hidden />
@@ -288,7 +355,22 @@ export function AppShell({ children }: { children?: React.ReactNode }) {
             </span>
           </div>
         )}
-        <main id="main" className="mx-auto w-full max-w-[1600px] min-w-0 flex-1 p-3 text-body sm:p-5">
+        {!known && identity.isError && (
+          <div className="px-3 pt-3 sm:px-5">
+            <ErrorState error={identity.error} onRetry={() => void identity.refetch()} />
+          </div>
+        )}
+        {/* Out of reach until the page knows which dataset it reads (decision record 0240): every
+            change carries that dataset, so no draft is made before it is known. */}
+        {reread.failed && (
+          <div className="px-3 pt-3 sm:px-5">
+            <ErrorState
+              error={new Error("What this page read before core's identity answered couldn't all be read again, so it takes no input yet.")}
+              onRetry={reread.retry}
+            />
+          </div>
+        )}
+        <main id="main" inert={!known || reread.blocked} className="mx-auto w-full max-w-[1600px] min-w-0 flex-1 p-3 text-body sm:p-5">
           {children ?? <Outlet />}
         </main>
       </div>
