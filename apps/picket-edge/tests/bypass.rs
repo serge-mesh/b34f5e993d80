@@ -1289,25 +1289,112 @@ fn ack_gate(upstream: PathBuf, path: PathBuf) -> AckGate {
     AckGate { path, hold, held }
 }
 
+/// What [`refuse_gate`] does with a frame the edge sends the helper.
+enum Gated {
+    /// Not an `ensure` holding a refused entry: passed on as it is.
+    Pass,
+    /// Every entry refused: this reply goes straight back.
+    Refuse(Bytes),
+    /// Some entries refused: the frame passed on holds the others, `kept` their indices in the
+    /// request as sent, `out` the refused ones'.
+    Split {
+        id: u64,
+        kept: Vec<usize>,
+        out: Vec<usize>,
+        frame: Bytes,
+    },
+}
+
+/// The entries at `indices`, reported failed as refused.
+fn refused_entries(indices: &[usize]) -> Vec<picket_api::helper::EntryFailure> {
+    indices
+        .iter()
+        .map(|&index| picket_api::helper::EntryFailure {
+            index,
+            reason: "refused".into(),
+        })
+        .collect()
+}
+
+/// A helper frame of `kind` and `id` carrying `data`.
+fn helper_frame(kind: String, id: Option<u64>, data: impl serde::Serialize) -> Bytes {
+    let f = picket_api::helper::Frame {
+        kind,
+        id,
+        data: serde_json::to_value(data).unwrap(),
+    };
+    Bytes::from(serde_json::to_vec(&f).unwrap())
+}
+
+/// [`Gated`] for a frame the edge sends the helper.
+fn gate_ensure(b: &Bytes, refused: &[IpAddr]) -> Gated {
+    use picket_api::helper::{EnsureRequest, EnsureResponse, Frame, kind};
+    let Ok(f) = serde_json::from_slice::<Frame>(b) else {
+        return Gated::Pass;
+    };
+    let (Some(id), true) = (f.id, f.kind == kind::ENSURE) else {
+        return Gated::Pass;
+    };
+    let Ok(req) = serde_json::from_value::<EnsureRequest>(f.data) else {
+        return Gated::Pass;
+    };
+    let (out, kept): (Vec<usize>, Vec<usize>) =
+        (0..req.entries.len()).partition(|&i| req.entries[i].src.is_some_and(|s| refused.contains(&s)));
+    if out.is_empty() {
+        return Gated::Pass;
+    }
+    if kept.is_empty() {
+        let reply = EnsureResponse {
+            ok: false,
+            failed: refused_entries(&out),
+        };
+        return Gated::Refuse(helper_frame(f.kind, f.id, reply));
+    }
+    let passed = EnsureRequest {
+        entries: kept.iter().map(|&i| req.entries[i].clone()).collect(),
+    };
+    Gated::Split {
+        id,
+        frame: helper_frame(f.kind, f.id, passed),
+        kept,
+        out,
+    }
+}
+
+/// The helper's reply to a split `ensure`, as the edge's whole request would have had it: its
+/// failures at their indices in the request as sent, and the refused entries failed too.
+fn merge_ensure_reply(b: &Bytes, kept: &[usize], out: &[usize]) -> Bytes {
+    use picket_api::helper::{EnsureResponse, EntryFailure, Frame};
+    let f: Frame = serde_json::from_slice(b).unwrap();
+    let resp: EnsureResponse = serde_json::from_value(f.data).unwrap_or_default();
+    let mut failed: Vec<EntryFailure> = resp
+        .failed
+        .into_iter()
+        .map(|e| EntryFailure {
+            index: kept[e.index],
+            reason: e.reason,
+        })
+        .collect();
+    failed.extend(refused_entries(out));
+    helper_frame(f.kind, f.id, EnsureResponse { ok: false, failed })
+}
+
+/// The id of a helper `ensure` reply.
+fn ensure_reply_id(b: &Bytes) -> Option<u64> {
+    use picket_api::helper::{Frame, kind};
+    serde_json::from_slice::<Frame>(b)
+        .ok()
+        .filter(|f| f.kind == kind::ENSURE)
+        .and_then(|f| f.id)
+}
+
 /// The real helper behind a socket of its own that refuses every `ensure` entry for one of the
 /// `refused` source addresses: those entries aren't passed on, the rest are, and the reply
 /// reports the refused ones failed along with whatever the helper reports for the others.
 fn refuse_gate(upstream: PathBuf, path: PathBuf, refused: Vec<IpAddr>) -> PathBuf {
     use futures_util::{SinkExt, StreamExt};
-    use picket_api::helper::{EnsureRequest, EnsureResponse, EntryFailure, Frame, kind};
     use tokio_util::codec::{Framed, LengthDelimitedCodec};
-    // Per request id passed on with entries left out: each passed-on entry's index in the
-    // request as sent, and the indices left out.
-    type Split = std::collections::HashMap<u64, (Vec<usize>, Vec<usize>)>;
-    let failed = |indices: &[usize]| -> Vec<EntryFailure> {
-        indices
-            .iter()
-            .map(|&index| EntryFailure {
-                index,
-                reason: "refused".into(),
-            })
-            .collect()
-    };
+    type Splits = std::collections::HashMap<u64, (Vec<usize>, Vec<usize>)>;
     let l = tokio::net::UnixListener::bind(&path).unwrap();
     tokio::spawn(async move {
         while let Ok((sock, _)) = l.accept().await {
@@ -1315,50 +1402,25 @@ fn refuse_gate(upstream: PathBuf, path: PathBuf, refused: Vec<IpAddr>) -> PathBu
             let (mut csink, mut cstream) = Framed::new(sock, LengthDelimitedCodec::new()).split();
             let (mut usink, mut ustream) = Framed::new(up, LengthDelimitedCodec::new()).split();
             let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Bytes>();
-            let split: Arc<std::sync::Mutex<Split>> = Arc::default();
-            let (refused, to_client, split_out) = (refused.clone(), tx.clone(), Arc::clone(&split));
+            let splits: Arc<std::sync::Mutex<Splits>> = Arc::default();
+            let (refused, to_edge, splits_out) = (refused.clone(), tx.clone(), Arc::clone(&splits));
             tokio::spawn(async move {
                 while let Some(Ok(b)) = cstream.next().await {
-                    let mut b = b.freeze();
-                    if let Ok(f) = serde_json::from_slice::<Frame>(&b)
-                        && f.kind == kind::ENSURE
-                        && let Ok(req) = serde_json::from_value::<EnsureRequest>(f.data.clone())
-                        && let Some(id) = f.id
-                    {
-                        let (out, kept): (Vec<usize>, Vec<usize>) = (0..req.entries.len())
-                            .partition(|&i| req.entries[i].src.is_some_and(|s| refused.contains(&s)));
-                        if !out.is_empty() {
-                            if kept.is_empty() {
-                                let reply = Frame {
-                                    kind: f.kind,
-                                    id: f.id,
-                                    data: serde_json::to_value(EnsureResponse {
-                                        ok: false,
-                                        failed: failed(&out),
-                                    })
-                                    .unwrap(),
-                                };
-                                if to_client
-                                    .send(Bytes::from(serde_json::to_vec(&reply).unwrap()))
-                                    .is_err()
-                                {
-                                    return;
-                                }
-                                continue;
+                    let b = b.freeze();
+                    let passed = match gate_ensure(&b, &refused) {
+                        Gated::Pass => b,
+                        Gated::Refuse(reply) => {
+                            if to_edge.send(reply).is_err() {
+                                return;
                             }
-                            let passed = EnsureRequest {
-                                entries: kept.iter().map(|&i| req.entries[i].clone()).collect(),
-                            };
-                            split_out.lock().unwrap().insert(id, (kept, out));
-                            let frame = Frame {
-                                kind: f.kind,
-                                id: f.id,
-                                data: serde_json::to_value(passed).unwrap(),
-                            };
-                            b = Bytes::from(serde_json::to_vec(&frame).unwrap());
+                            continue;
                         }
-                    }
-                    if usink.send(b).await.is_err() {
+                        Gated::Split { id, kept, out, frame } => {
+                            splits_out.lock().unwrap().insert(id, (kept, out));
+                            frame
+                        }
+                    };
+                    if usink.send(passed).await.is_err() {
                         return;
                     }
                 }
@@ -1372,33 +1434,13 @@ fn refuse_gate(upstream: PathBuf, path: PathBuf, refused: Vec<IpAddr>) -> PathBu
             });
             tokio::spawn(async move {
                 while let Some(Ok(b)) = ustream.next().await {
-                    let mut b = b.freeze();
-                    if let Ok(f) = serde_json::from_slice::<Frame>(&b)
-                        && f.kind == kind::ENSURE
-                        && let Some((kept, out)) = f.id.and_then(|id| split.lock().unwrap().remove(&id))
-                    {
-                        let resp: EnsureResponse = serde_json::from_value(f.data.clone()).unwrap_or_default();
-                        let mut all: Vec<EntryFailure> = resp
-                            .failed
-                            .into_iter()
-                            .map(|e| EntryFailure {
-                                index: kept[e.index],
-                                reason: e.reason,
-                            })
-                            .collect();
-                        all.extend(failed(&out));
-                        let frame = Frame {
-                            kind: f.kind,
-                            id: f.id,
-                            data: serde_json::to_value(EnsureResponse {
-                                ok: false,
-                                failed: all,
-                            })
-                            .unwrap(),
-                        };
-                        b = Bytes::from(serde_json::to_vec(&frame).unwrap());
-                    }
-                    if tx.send(b).is_err() {
+                    let b = b.freeze();
+                    let split = ensure_reply_id(&b).and_then(|id| splits.lock().unwrap().remove(&id));
+                    let reply = match split {
+                        Some((kept, out)) => merge_ensure_reply(&b, &kept, &out),
+                        None => b,
+                    };
+                    if tx.send(reply).is_err() {
                         return;
                     }
                 }
