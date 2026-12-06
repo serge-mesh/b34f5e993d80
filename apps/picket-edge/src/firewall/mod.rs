@@ -1762,8 +1762,18 @@ impl FwClient {
     /// may hand it back to the device it left (edge-firewall.md §1). An address never seen in the
     /// table has no owner. Takes the `addr_owner` lock briefly (it is locked last).
     pub(crate) fn owner_mac(&self, ip: &IpAddr) -> Option<crate::neighbours::Mac> {
+        self.owner_mac_in(&self.neighbours.snapshot(), ip)
+    }
+
+    /// [`Self::owner_mac`] against a snapshot of the neighbour table (a caller deciding several
+    /// things from one snapshot).
+    pub(crate) fn owner_mac_in(
+        &self,
+        map: &crate::neighbours::NeighbourMap,
+        ip: &IpAddr,
+    ) -> Option<crate::neighbours::Mac> {
         let ip = ip.to_canonical();
-        self.neighbours.mac_of(&ip).or_else(|| {
+        map.by_ip.get(&ip).copied().or_else(|| {
             self.addr_owner
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
@@ -1846,13 +1856,14 @@ impl FwClient {
     /// Ends `device`'s IP allow on `keys`, keeping any live DNS grant: only a key whose allow
     /// `device` still holds, checked under the shadow lock with the write. A key that moved
     /// meanwhile and now carries the new owner's own allow keeps it (edge.md §12: allows are
-    /// per device). See [`Self::set_allow`] for what is sent.
+    /// per device). A lowered `max(dns_exp, allow_exp)` is sent as an `ensure` with it, or a
+    /// `delete` once it has passed (edge-firewall.md §3).
     pub fn revoke_allow(&self, device: &str, keys: &[FwKey]) {
         self.write_allow(keys, None, Some(device), false);
     }
 
-    /// Re-times `device`'s IP allow on `keys` to `secs` from now, as [`Self::set_allow`] does,
-    /// but only on a key `device` still holds the allow on and whose address no other device owns
+    /// Re-times `device`'s IP allow on `keys` to `secs` from now (what is sent as for
+    /// [`Self::revoke_allow`]), but only on a key `device` still holds the allow on and whose address no other device owns
     /// ([`Self::owner_mac`]), checked under the shadow lock with the write, so an address
     /// move that lands meanwhile (its cleanup takes the same lock) can't leave the new owner's
     /// key with this device's expiry (edge.md §12: allows are per device). Other keys are left
@@ -1864,7 +1875,7 @@ impl FwClient {
     /// Writes the allow expiry of `keys`; with `device`, only where `device` holds the allow,
     /// and with `on_its_address` also only where the address is still `device`'s.
     fn write_allow(&self, keys: &[FwKey], secs: Option<u64>, device: Option<&str>, on_its_address: bool) {
-        if !self.needed() {
+        if keys.is_empty() || !self.needed() {
             return;
         }
         let now = self.now_s();

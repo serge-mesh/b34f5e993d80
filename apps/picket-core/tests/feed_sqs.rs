@@ -1166,7 +1166,6 @@ async fn edit_provider(c: &Core, f: impl FnOnce(&mut Value)) {
     assert_eq!(st, StatusCode::OK, "{}", r.text().await.unwrap());
 }
 
-/// The feed watcher has finished applying the last committed edit, including the poller sync.
 /// feed-scheduling.md §5: an edit of a provider's source while a check of the old source finishes
 /// resets its last check (`invalidate_provider_source`), so the edited source's own check runs at
 /// once rather than after `min_interval`; the old check, ending, doesn't record its time over that
@@ -1181,7 +1180,8 @@ async fn a_source_edited_while_a_check_finishes_is_checked_at_once() {
     let mut def = provider("1m", "1h");
     def["config"]["url"] = json!(format!("https://{LISTS}/b.txt"));
     save_config(&c, Method::PUT, "/feed-providers/q", &def).await;
-    wait_until("the edit's reset", || async { c.state.feeds.last_check("q").is_none() }).await;
+    reloaded(&c).await;
+    assert_eq!(c.state.feeds.last_check("q"), None, "the edit reset the last check");
     resume.send(()).unwrap();
     wait_until("the edited source's check", || async {
         srv.seen().iter().any(|r| r.host == LISTS && r.path == "/b.txt")
@@ -1189,6 +1189,7 @@ async fn a_source_edited_while_a_check_finishes_is_checked_at_once() {
     .await;
 }
 
+/// The feed watcher has finished applying the last committed edit, including the poller sync.
 async fn reloaded(c: &Core) {
     let generation = *c.state.config.subscribe().borrow();
     let mut seen = c.state.feeds.config_seen().subscribe();

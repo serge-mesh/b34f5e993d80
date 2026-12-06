@@ -911,7 +911,8 @@ impl Feeds {
     /// while it ran (a newer generation: a source, module, config or proxy change) reset the
     /// provider's last check, so the edited source's own check isn't held back by `min_interval`
     /// (`config::store::invalidate_provider_source`); this check, of the old source, leaves that
-    /// reset in place rather than record its time over it.
+    /// reset in place rather than record its time over it, and leaves the trigger's next time to
+    /// the edited source's own check.
     pub(crate) fn provider_checked(
         &self,
         provider: &str,
@@ -924,8 +925,8 @@ impl Feeds {
                 let p = i.providers.entry(provider.to_string()).or_default();
                 let trigger = p.def.as_ref().map_or(used, |d| &d.trigger);
                 let changed = trigger != used;
-                p.trigger_next = schedule::trigger_next(trigger, at, Some(at));
                 if p.generations.source == source_gen {
+                    p.trigger_next = schedule::trigger_next(trigger, at, Some(at));
                     p.last_check = Some(at);
                 }
                 p.cause = None;

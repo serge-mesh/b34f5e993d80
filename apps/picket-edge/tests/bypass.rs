@@ -1289,6 +1289,178 @@ fn ack_gate(upstream: PathBuf, path: PathBuf) -> AckGate {
     AckGate { path, hold, held }
 }
 
+/// The real helper behind a socket of its own that refuses every `ensure` entry for one of the
+/// `refused` source addresses: those entries aren't passed on, the rest are, and the reply
+/// reports the refused ones failed along with whatever the helper reports for the others.
+fn refuse_gate(upstream: PathBuf, path: PathBuf, refused: Vec<IpAddr>) -> PathBuf {
+    use futures_util::{SinkExt, StreamExt};
+    use picket_api::helper::{EnsureRequest, EnsureResponse, EntryFailure, Frame, kind};
+    use tokio_util::codec::{Framed, LengthDelimitedCodec};
+    // Per request id passed on with entries left out: each passed-on entry's index in the
+    // request as sent, and the indices left out.
+    type Split = std::collections::HashMap<u64, (Vec<usize>, Vec<usize>)>;
+    let failed = |indices: &[usize]| -> Vec<EntryFailure> {
+        indices
+            .iter()
+            .map(|&index| EntryFailure {
+                index,
+                reason: "refused".into(),
+            })
+            .collect()
+    };
+    let l = tokio::net::UnixListener::bind(&path).unwrap();
+    tokio::spawn(async move {
+        while let Ok((sock, _)) = l.accept().await {
+            let up = tokio::net::UnixStream::connect(&upstream).await.unwrap();
+            let (mut csink, mut cstream) = Framed::new(sock, LengthDelimitedCodec::new()).split();
+            let (mut usink, mut ustream) = Framed::new(up, LengthDelimitedCodec::new()).split();
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Bytes>();
+            let split: Arc<std::sync::Mutex<Split>> = Arc::default();
+            let (refused, to_client, split_out) = (refused.clone(), tx.clone(), Arc::clone(&split));
+            tokio::spawn(async move {
+                while let Some(Ok(b)) = cstream.next().await {
+                    let mut b = b.freeze();
+                    if let Ok(f) = serde_json::from_slice::<Frame>(&b)
+                        && f.kind == kind::ENSURE
+                        && let Ok(req) = serde_json::from_value::<EnsureRequest>(f.data.clone())
+                        && let Some(id) = f.id
+                    {
+                        let (out, kept): (Vec<usize>, Vec<usize>) = (0..req.entries.len())
+                            .partition(|&i| req.entries[i].src.is_some_and(|s| refused.contains(&s)));
+                        if !out.is_empty() {
+                            if kept.is_empty() {
+                                let reply = Frame {
+                                    kind: f.kind,
+                                    id: f.id,
+                                    data: serde_json::to_value(EnsureResponse {
+                                        ok: false,
+                                        failed: failed(&out),
+                                    })
+                                    .unwrap(),
+                                };
+                                if to_client
+                                    .send(Bytes::from(serde_json::to_vec(&reply).unwrap()))
+                                    .is_err()
+                                {
+                                    return;
+                                }
+                                continue;
+                            }
+                            let passed = EnsureRequest {
+                                entries: kept.iter().map(|&i| req.entries[i].clone()).collect(),
+                            };
+                            split_out.lock().unwrap().insert(id, (kept, out));
+                            let frame = Frame {
+                                kind: f.kind,
+                                id: f.id,
+                                data: serde_json::to_value(passed).unwrap(),
+                            };
+                            b = Bytes::from(serde_json::to_vec(&frame).unwrap());
+                        }
+                    }
+                    if usink.send(b).await.is_err() {
+                        return;
+                    }
+                }
+            });
+            tokio::spawn(async move {
+                while let Some(b) = rx.recv().await {
+                    if csink.send(b).await.is_err() {
+                        return;
+                    }
+                }
+            });
+            tokio::spawn(async move {
+                while let Some(Ok(b)) = ustream.next().await {
+                    let mut b = b.freeze();
+                    if let Ok(f) = serde_json::from_slice::<Frame>(&b)
+                        && f.kind == kind::ENSURE
+                        && let Some((kept, out)) = f.id.and_then(|id| split.lock().unwrap().remove(&id))
+                    {
+                        let resp: EnsureResponse = serde_json::from_value(f.data.clone()).unwrap_or_default();
+                        let mut all: Vec<EntryFailure> = resp
+                            .failed
+                            .into_iter()
+                            .map(|e| EntryFailure {
+                                index: kept[e.index],
+                                reason: e.reason,
+                            })
+                            .collect();
+                        all.extend(failed(&out));
+                        let frame = Frame {
+                            kind: f.kind,
+                            id: f.id,
+                            data: serde_json::to_value(EnsureResponse {
+                                ok: false,
+                                failed: all,
+                            })
+                            .unwrap(),
+                        };
+                        b = Bytes::from(serde_json::to_vec(&frame).unwrap());
+                    }
+                    if tx.send(b).is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    path
+}
+
+/// edge.md §12: a re-check covers each of a device's new addresses on its own: one whose entry
+/// the helper refuses stays out, and the device's other new address is still covered and
+/// listed (a single grant for both covered both or neither).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refused_new_address_leaves_the_devices_other_new_address_covered() {
+    use picket_edge::neighbours::{Change, format_mac};
+    let h = helperkit::start();
+    let d = dirs();
+    std::fs::create_dir_all(&d.run).unwrap();
+    let (x, y, z): (IpAddr, IpAddr, IpAddr) = (
+        "127.0.0.1".parse().unwrap(),
+        "127.0.0.2".parse().unwrap(),
+        "127.0.0.3".parse().unwrap(),
+    );
+    let gate = refuse_gate(h.path.clone(), d.run.join("refuse.sock"), vec![y]);
+    let e = env(
+        json!({"self_service": true, "max_duration": "1h", "ips": true}),
+        enforce_lo(),
+        Some(gate),
+    )
+    .await;
+    let edge = Arc::clone(&e.r.edge);
+    assert!(wait_until(T, || edge.fw.state.load().connected).await);
+    let a = [0x02, 0, 0, 0, 0, 0x0a];
+    edge.neighbours.apply(&[Change::Upsert { ip: x, mac: a }]);
+    let (st, v) = e
+        .ext(
+            "PATCH",
+            Some(json!([{"ip": "1.2.3.4", "expires_at": now() + 600}])),
+        )
+        .await;
+    assert_eq!(st, 200, "{v}");
+    let id = v[0]["allow_id"].as_str().unwrap().to_owned();
+    let stored = || edge.allows.list().into_iter().find(|s| s.allow_id == id).unwrap();
+    // The device gains two addresses at once; the helper refuses y's entry.
+    edge.neighbours
+        .apply(&[Change::Upsert { ip: y, mac: a }, Change::Upsert { ip: z, mac: a }]);
+    // A device re-check of its own, whatever the one the event started has done: it takes the
+    // bypass lock, so the expansion has finished once it returns.
+    edge.bypass.recheck_device(&edge, &format_mac(&a)).await;
+    assert!(
+        h.has("picket4", Some("127.0.0.3"), "1.2.3.4") && !h.has("picket4", Some("127.0.0.2"), "1.2.3.4"),
+        "{:?}",
+        h.members("picket4")
+    );
+    let listed = stored().addresses;
+    assert!(
+        listed.contains(&"127.0.0.3".to_owned()) && !listed.contains(&"127.0.0.2".to_owned()),
+        "{listed:?}"
+    );
+    e.r.shutdown().await;
+}
+
 /// An address that moves to another device while a new or extended IP allow waits for the
 /// helper's ack isn't listed by the allow the request stores, and its new owner gets no entry
 /// from it (edge.md §12; edge-firewall.md §1). The device's other address stays covered.
