@@ -1413,10 +1413,14 @@ impl Bypass {
                 n.addresses.retain(|x| owned_by_or_unknown(edge, x, &m));
             }
         }
-        let listed: std::collections::HashSet<FwKey> =
-            changes.iter().flat_map(|(n, _)| allow_keys(n)).collect();
-        let (granted, moved): (DeviceKeys, DeviceKeys) =
-            granted.into_iter().partition(|(_, k)| listed.contains(k));
+        // By device too: in a catch-up, another device's allow can list the same key.
+        let listed: std::collections::HashSet<(&str, FwKey)> = changes
+            .iter()
+            .flat_map(|(n, _)| allow_keys(n).into_iter().map(move |k| (n.device.as_str(), k)))
+            .collect();
+        let (granted, moved): (DeviceKeys, DeviceKeys) = granted
+            .into_iter()
+            .partition(|(d, k)| listed.contains(&(d.as_str(), *k)));
         revoke_each(edge, &moved);
         // Every change takes effect whether or not allows.json takes it, address expansions
         // included (their kernel entries exist already): the memory stays authoritative, so a
@@ -1519,7 +1523,7 @@ fn revoke_each(edge: &Edge, keys: &[(String, FwKey)]) {
 fn owned_by_or_unknown(edge: &Edge, x: &str, m: &crate::neighbours::Mac) -> bool {
     x.parse::<IpAddr>()
         .ok()
-        .and_then(|ip| edge.fw.owner_mac(&ip, true))
+        .and_then(|ip| edge.fw.owner_mac(&ip))
         .is_none_or(|o| o == *m)
 }
 
@@ -1562,13 +1566,7 @@ fn drop_moved_after_write<'a>(edge: &Edge, allows: impl IntoIterator<Item = &'a 
 /// (`device` is the request's) loses the allow too, rather than getting the previous expiry back
 /// under its new owner (edge-firewall.md §1).
 fn undo_grants(edge: &Edge, device: &str, granted: &[(Vec<FwKey>, Option<StoredAllow>)], now: Timestamp) {
-    let mac = crate::neighbours::parse_mac(device);
-    let still_held = |k: &FwKey| {
-        mac.is_none_or(|m| {
-            k.src
-                .is_none_or(|ip| edge.fw.owner_mac(&ip, true).is_none_or(|o| o == m))
-        })
-    };
+    let still_held = |k: &FwKey| k.src.is_none_or(|ip| edge.fw.device_holds(device, &ip));
     for (keys, prev) in granted {
         match prev {
             None => edge.fw.revoke_allow(device, keys),
